@@ -2266,9 +2266,12 @@ function renderInvoiceModal() {
         : ''
       return `
         <div class="invoice-product-row ${quantity ? 'is-selected' : ''} ${unpriced ? 'is-unpriced' : ''} ${isExactSearchMatch ? 'is-exact-search-match' : ''}" data-invoice-product-row="${product.id}">
-          <button type="button" class="invoice-product-select" aria-label="${quantity ? 'إلغاء تحديد' : 'تحديد'} ${escapeHtml(product.name)}" aria-pressed="${quantity > 0}" ${unpriced ? 'disabled' : ''}>
-            <span class="invoice-product-name" title="${escapeHtml(product.name)}">${highlightProductName(product.name, term)}</span>
-          </button>
+          <div class="invoice-product-main">
+            ${product.imageUrl ? `<button type="button" class="invoice-product-image-trigger" data-invoice-image-url="${escapeHtml(product.imageUrl)}" data-product-name="${escapeHtml(product.name)}" aria-label="عرض صورة ${escapeHtml(product.name)}"><img class="invoice-product-image" src="${escapeHtml(optimizedProductImageUrl(product.imageUrl))}" alt="" loading="lazy"></button>` : ''}
+            <button type="button" class="invoice-product-select" aria-label="${quantity ? 'إلغاء تحديد' : 'تحديد'} ${escapeHtml(product.name)}" aria-pressed="${quantity > 0}" ${unpriced ? 'disabled' : ''}>
+              <span class="invoice-product-name" title="${escapeHtml(product.name)}">${highlightProductName(product.name, term)}</span>
+            </button>
+          </div>
           <div class="invoice-product-prices">
             <div class="invoice-product-price-values">${unpriced ? '<span class="invoice-product-price">غير مسعر</span>' : `<span class="invoice-product-price">${money(price)}$</span>${secondaryPrice}`}</div>
           </div>
@@ -2303,9 +2306,16 @@ function renderInvoiceModal() {
     }
     list.querySelectorAll<HTMLDivElement>('[data-invoice-product-row]').forEach((row) => {
       row.addEventListener('click', (event) => {
-        if (event.target instanceof Element && event.target.closest('.invoice-quantity-controls, [data-invoice-price-edit]')) return
+        if (event.target instanceof Element && event.target.closest('.invoice-quantity-controls, [data-invoice-price-edit], .invoice-product-image-trigger')) return
         toggleProductSelection(row.dataset.invoiceProductRow!)
       })
+    })
+    list.querySelectorAll<HTMLButtonElement>('.invoice-product-image-trigger').forEach((trigger) => {
+      trigger.addEventListener('click', (event) => {
+        event.stopPropagation()
+        showProductImage(trigger.dataset.invoiceImageUrl!, trigger.dataset.productName!, trigger)
+      })
+      trigger.querySelector('img')?.addEventListener('error', () => trigger.remove(), { once: true })
     })
     list.querySelectorAll<HTMLInputElement>('input[data-invoice-quantity]').forEach((quantityInput) => {
       const updateDecreaseButton = (quantity: number) => {
