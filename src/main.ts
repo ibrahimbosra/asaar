@@ -217,6 +217,14 @@ function optimizedProductImageUrl(value: string): string {
   }
 }
 function normalizeName(value: string) { return value.trim().replace(/\s+/g, ' ').normalize('NFC').toLocaleLowerCase('ar') }
+function compareSearchRelevance(a: NamedEntity, b: NamedEntity, term: string) {
+  if (!term) return naturalSort(a, b)
+  const rank = (name: string) => {
+    const normalizedName = name.toLocaleLowerCase('ar')
+    return normalizedName === term ? 0 : normalizedName.startsWith(term) ? 1 : 2
+  }
+  return rank(a.name) - rank(b.name) || naturalSort(a, b)
+}
 const developerFooter = () => '<footer class="developer-footer"><span class="developer-mark">R</span><span>تم التطوير بواسطة إبراهيم المقداد</span><a href="tel:0937708649" dir="ltr">0937708649</a></footer>'
 function highlightProductName(value: string, search: string) {
   const term = search.trim()
@@ -374,7 +382,7 @@ function updateProductList() {
   const count = document.querySelector('#product-count')
   const search = document.querySelector<HTMLInputElement>('#search')?.value.trim().toLocaleLowerCase('ar') || ''
   if (!list) return
-  const visible = products.filter((product) => (!favoritesFilterActive || product.isFavorite) && (selectedCategoryId === 'all' || product.categoryId === selectedCategoryId) && product.name.toLocaleLowerCase('ar').includes(search)).sort(naturalSort)
+  const visible = products.filter((product) => (!favoritesFilterActive || product.isFavorite) && (selectedCategoryId === 'all' || product.categoryId === selectedCategoryId) && product.name.toLocaleLowerCase('ar').includes(search)).sort((a, b) => compareSearchRelevance(a, b, search))
   const displayed = visible.slice(0, productDisplayLimit)
   if (count) count.textContent = String(products.length)
   list.innerHTML = visible.length ? displayed.map((product, index) => {
@@ -2243,7 +2251,7 @@ function renderInvoiceModal() {
           const rightSelected = quantities.has(right.id)
           if (leftSelected !== rightSelected) return leftSelected ? -1 : 1
         }
-        return naturalSort(left, right)
+        return compareSearchRelevance(left, right, term)
       })
     const selectedNumberOrder = sortSelectedFirst
       ? products.filter((product) => quantities.has(product.id)).sort(naturalSort).map((product) => product.id)
