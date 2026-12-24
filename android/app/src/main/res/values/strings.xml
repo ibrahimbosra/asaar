@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">الأسعار</string>
+    <string name="title_activity_main">الأسعار</string>
+    <string name="package_name">com.ibrahimbosra.asaar</string>
+    <string name="custom_url_scheme">com.ibrahimbosra.asaar</string>
+</resources>

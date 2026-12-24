@@ -1,4 +1,7 @@
 import './style.css'
+import { App } from '@capacitor/app'
+import { Capacitor } from '@capacitor/core'
+import { Dialog } from '@capacitor/dialog'
 import { initializeApp } from 'firebase/app'
 import { browserLocalPersistence, createUserWithEmailAndPassword, getAuth, onAuthStateChanged, setPersistence, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth'
 import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, getFirestore, onSnapshot, query, runTransaction, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore'
@@ -579,8 +582,6 @@ function showToast(message: string) {
   toastTimer = setTimeout(() => toast?.classList.remove('is-visible'), 3000)
 }
 function enableBackExitConfirmation() {
-  history.pushState({ asaarBackGuard: true }, '', window.location.href)
-  let allowBackNavigation = false
   const closeTopmostOverlay = () => {
     const policyDialog = document.querySelector<HTMLDialogElement>('.privacy-policy-dialog[open]')
     if (policyDialog) {
@@ -595,15 +596,30 @@ function enableBackExitConfirmation() {
     else overlay.click()
     return true
   }
-  const showExitConfirmation = () => {
+  const showExitConfirmation = (onConfirm: () => void) => {
     const element = modal('<p class="eyebrow">تأكيد الخروج</p><h2>هل تريد الخروج من التطبيق؟</h2><p class="modal-copy">يمكنك العودة إلى التطبيق في أي وقت.</p><div class="modal-actions"><button class="secondary-button" id="cancel-app-exit" type="button">إلغاء</button><button class="danger-button" id="confirm-app-exit" type="button">خروج</button></div>')
     element.querySelector<HTMLButtonElement>('#cancel-app-exit')!.addEventListener('click', () => element.remove())
     element.querySelector<HTMLButtonElement>('#confirm-app-exit')!.addEventListener('click', () => {
-      allowBackNavigation = true
       element.remove()
-      history.back()
+      onConfirm()
     })
   }
+  if (Capacitor.getPlatform() === 'android') {
+    void App.addListener('backButton', () => {
+      if (closeTopmostOverlay()) return
+      void Dialog.confirm({
+        title: 'تأكيد الخروج',
+        message: 'هل تريد الخروج من التطبيق؟',
+        okButtonTitle: 'خروج',
+        cancelButtonTitle: 'البقاء',
+      }).then(({ value }) => {
+        if (value) return App.exitApp()
+      }).catch((error: unknown) => console.error('Failed to confirm Android app exit:', error))
+    }).catch((error: unknown) => console.error('Failed to register Android back-button handling:', error))
+    return
+  }
+  history.pushState({ asaarBackGuard: true }, '', window.location.href)
+  let allowBackNavigation = false
   window.addEventListener('popstate', () => {
     if (allowBackNavigation) {
       allowBackNavigation = false
@@ -614,7 +630,10 @@ function enableBackExitConfirmation() {
       return
     }
     history.pushState({ asaarBackGuard: true }, '', window.location.href)
-    showExitConfirmation()
+    showExitConfirmation(() => {
+      allowBackNavigation = true
+      history.back()
+    })
   })
   window.addEventListener('beforeunload', (event) => {
     if (!isStandalone() || allowBackNavigation) return
@@ -3462,6 +3481,7 @@ async function installPwa() { if (!deferredInstall || isStandalone()) return; de
 window.addEventListener('beforeinstallprompt', (event) => { event.preventDefault(); deferredInstall = event as BeforeInstallPromptEvent; updateInstallButton() })
 window.addEventListener('appinstalled', () => { deferredInstall = null; updateInstallButton() })
 if ('serviceWorker' in navigator) window.addEventListener('load', () => {
+  if (Capacitor.isNativePlatform()) return
   if (import.meta.env.DEV) {
     void navigator.serviceWorker.getRegistration(new URL(import.meta.env.BASE_URL, window.location.href).href)
       .then((registration) => registration?.unregister())
