@@ -580,16 +580,41 @@ function showToast(message: string) {
 }
 function enableBackExitConfirmation() {
   history.pushState({ asaarBackGuard: true }, '', window.location.href)
-  let exitConfirmationTimer: ReturnType<typeof setTimeout> | undefined
+  let allowBackNavigation = false
+  const closeTopmostOverlay = () => {
+    const policyDialog = document.querySelector<HTMLDialogElement>('.privacy-policy-dialog[open]')
+    if (policyDialog) {
+      policyDialog.close()
+      return true
+    }
+    const overlays = document.querySelectorAll<HTMLElement>('.modal-backdrop, .invoice-price-editor-backdrop, .invoice-customer-export-backdrop, .image-viewer-backdrop')
+    const overlay = overlays[overlays.length - 1]
+    if (!overlay) return false
+    const closeButton = overlay.querySelector<HTMLButtonElement>('.modal-close, .invoice-price-editor-close, .invoice-price-editor-cancel, .invoice-customer-export-close, .invoice-customer-export-cancel, .image-viewer-close, #cancel-delete, #cancel-category-delete, #cancel-app-exit')
+    if (closeButton) closeButton.click()
+    else overlay.click()
+    return true
+  }
+  const showExitConfirmation = () => {
+    const element = modal('<p class="eyebrow">تأكيد الخروج</p><h2>هل تريد الخروج من التطبيق؟</h2><p class="modal-copy">يمكنك العودة إلى التطبيق في أي وقت.</p><div class="modal-actions"><button class="secondary-button" id="cancel-app-exit" type="button">إلغاء</button><button class="danger-button" id="confirm-app-exit" type="button">خروج</button></div>')
+    element.querySelector<HTMLButtonElement>('#cancel-app-exit')!.addEventListener('click', () => element.remove())
+    element.querySelector<HTMLButtonElement>('#confirm-app-exit')!.addEventListener('click', () => {
+      allowBackNavigation = true
+      element.remove()
+      history.back()
+    })
+  }
   window.addEventListener('popstate', () => {
-    if (exitConfirmationTimer) {
-      clearTimeout(exitConfirmationTimer)
-      exitConfirmationTimer = undefined
+    if (allowBackNavigation) {
+      allowBackNavigation = false
       return
     }
-    showToast('اضغط زر الرجوع مرة أخرى خلال ثانيتين للخروج')
+    if (closeTopmostOverlay()) {
+      history.pushState({ asaarBackGuard: true }, '', window.location.href)
+      return
+    }
     history.pushState({ asaarBackGuard: true }, '', window.location.href)
-    exitConfirmationTimer = setTimeout(() => { exitConfirmationTimer = undefined }, 2000)
+    showExitConfirmation()
   })
 }
 function notifyAutoBackupDue(authUid: string) {
