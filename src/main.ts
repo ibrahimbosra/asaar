@@ -616,6 +616,11 @@ function enableBackExitConfirmation() {
     history.pushState({ asaarBackGuard: true }, '', window.location.href)
     showExitConfirmation()
   })
+  window.addEventListener('beforeunload', (event) => {
+    if (!isStandalone() || allowBackNavigation) return
+    event.preventDefault()
+    event.returnValue = ''
+  })
 }
 function notifyAutoBackupDue(authUid: string) {
   if (document.hidden) return
