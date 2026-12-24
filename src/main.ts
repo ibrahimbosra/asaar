@@ -578,6 +578,20 @@ function showToast(message: string) {
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = setTimeout(() => toast?.classList.remove('is-visible'), 3000)
 }
+function enableBackExitConfirmation() {
+  history.pushState({ asaarBackGuard: true }, '', window.location.href)
+  let exitConfirmationTimer: ReturnType<typeof setTimeout> | undefined
+  window.addEventListener('popstate', () => {
+    if (exitConfirmationTimer) {
+      clearTimeout(exitConfirmationTimer)
+      exitConfirmationTimer = undefined
+      return
+    }
+    showToast('اضغط زر الرجوع مرة أخرى خلال ثانيتين للخروج')
+    history.pushState({ asaarBackGuard: true }, '', window.location.href)
+    exitConfirmationTimer = setTimeout(() => { exitConfirmationTimer = undefined }, 2000)
+  })
+}
 function notifyAutoBackupDue(authUid: string) {
   if (document.hidden) return
   try {
@@ -3427,4 +3441,5 @@ if ('serviceWorker' in navigator) window.addEventListener('load', () => {
   void navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`, { scope: import.meta.env.BASE_URL })
     .catch((error) => console.error('Failed to register the service worker:', error))
 })
+enableBackExitConfirmation()
 startAuth()
