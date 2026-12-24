@@ -4,13 +4,16 @@ import { Capacitor } from '@capacitor/core'
 import { Dialog } from '@capacitor/dialog'
 import { initializeApp } from 'firebase/app'
 import { browserLocalPersistence, createUserWithEmailAndPassword, getAuth, onAuthStateChanged, setPersistence, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth'
-import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, getFirestore, onSnapshot, query, runTransaction, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore'
+import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, initializeFirestore, onSnapshot, persistentLocalCache, persistentSingleTabManager, query, runTransaction, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore'
 import type { BackupSettings, RestoreMode, RestorePlan, ValidatedBackup } from './user-backup'
+import { isFirestoreReadOnly, offlineReadOnlyMessage, requireFirestoreWriteAccess, setFirestoreServerAvailable } from './offline-mode'
 
 const firebaseConfig = { apiKey: 'AIzaSyAnaTxPXhxMI3A-U4IucbEDfQ8hOTbix_w', authDomain: 'msalma-1d983.firebaseapp.com', projectId: 'msalma-1d983', storageBucket: 'msalma-1d983.firebasestorage.app', messagingSenderId: '1029462661783', appId: '1:1029462661783:web:61a7c2fd8336326fab27d2' }
 const app = initializeApp(firebaseConfig)
 const auth = getAuth(app)
-const db = getFirestore(app)
+const db = initializeFirestore(app, {
+  localCache: persistentLocalCache({ tabManager: persistentSingleTabManager(undefined) }),
+})
 const appRoot = document.querySelector<HTMLDivElement>('#app')!
 
 type Product = { id: string; name: string; price: number; number: number; storedNumber: boolean; categoryId: string | null; isFavorite: boolean; imageUrl?: string }
@@ -60,6 +63,8 @@ let settings: Settings = defaultSettings
 let backupImportActive = false
 let unsubscribeProducts: () => void = () => undefined
 let unsubscribeCategories: () => void = () => undefined
+let productsSnapshotFromCache = true
+let categoriesSnapshotFromCache = true
 let deferredInstall: BeforeInstallPromptEvent | null = null
 let quickNavTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -167,6 +172,7 @@ function resolveDataUserId(user: User): string {
 
 async function getNextInvoiceNumber(ownerId: string): Promise<string> {
   if (!ownerId) throw new Error('Invoice owner is unavailable')
+  requireFirestoreWriteAccess()
   const ownerRef = doc(db, 'users', ownerId)
   const nextNumber = await runTransaction(db, async (transaction) => {
     const snapshot = await transaction.get(ownerRef)
@@ -267,7 +273,27 @@ function saveCachedSettings(uid: string, value: Settings) { localStorage.setItem
 function stableNumber(id: string) { let hash = 0; for (const character of id) hash = (hash * 31 + character.charCodeAt(0)) >>> 0; return (hash % 900000) + 100000 }
 function parseProduct(id: string, data: Record<string, unknown>): Product | null { const name = typeof data.name === 'string' ? data.name.trim() : ''; const price = typeof data.price === 'number' && Number.isFinite(data.price) && data.price > 0 ? data.price : Number.NaN; if (!name) return null; const storedNumber = typeof data.number === 'number' && Number.isInteger(data.number) && data.number > 0; const categoryId = typeof data.categoryId === 'string' && data.categoryId.trim() ? data.categoryId : null; const imageUrl = normalizeProductImageUrl(data.imageUrl); return { id, name, price, number: storedNumber ? data.number as number : stableNumber(id), storedNumber, categoryId, isFavorite: data.isFavorite === true, ...(imageUrl ? { imageUrl } : {}) } }
 function parseCategory(id: string, data: Record<string, unknown>): Category | null { const name = typeof data.name === 'string' ? data.name.trim() : ''; return name ? { id, name } : null }
-function friendlyError(error: unknown) { const code = typeof error === 'object' && error && 'code' in error ? String((error as { code: string }).code) : ''; return code.includes('network') || code.includes('unavailable') ? 'لا يوجد اتصال حاليًا. تحقق من الإنترنت وحاول مجددًا.' : 'تعذر حفظ التغيير. حاول مجددًا.' }
+function friendlyError(error: unknown) { if (error instanceof Error && error.message === offlineReadOnlyMessage) return offlineReadOnlyMessage; const code = typeof error === 'object' && error && 'code' in error ? String((error as { code: string }).code) : ''; return code.includes('network') || code.includes('unavailable') ? 'لا يوجد اتصال حاليًا. تحقق من الإنترنت وحاول مجددًا.' : 'تعذر حفظ التغيير. حاول مجددًا.' }
+function updateOfflineStatus() {
+  setFirestoreServerAvailable(navigator.onLine && !productsSnapshotFromCache && !categoriesSnapshotFromCache)
+  const status = document.querySelector<HTMLElement>('#offline-status')
+  if (!status) return
+  const readOnly = isFirestoreReadOnly()
+  status.hidden = !readOnly
+  status.textContent = navigator.onLine
+    ? 'جارٍ الاتصال بالخادم. ستتوفر التعديلات بعد اكتمال المزامنة.'
+    : 'أنت دون اتصال. يمكنك عرض البيانات المحفوظة فقط؛ التعديل غير متاح.'
+}
+window.addEventListener('offline', () => {
+  productsSnapshotFromCache = true
+  categoriesSnapshotFromCache = true
+  updateOfflineStatus()
+})
+window.addEventListener('online', () => {
+  productsSnapshotFromCache = true
+  categoriesSnapshotFromCache = true
+  updateOfflineStatus()
+})
 function firestoreErrorMessage(error: unknown) { const code = typeof error === 'object' && error && 'code' in error ? String((error as { code: string }).code) : ''; if (code.includes('permission-denied')) return 'لا تملك صلاحية قراءة هذه المنتجات.'; if (code.includes('unauthenticated')) return 'انتهت جلسة تسجيل الدخول. سجّل الدخول مجددًا.'; if (code.includes('unavailable') || code.includes('network') || code.includes('deadline-exceeded')) return 'تعذر الاتصال حاليًا. تحقق من الإنترنت وحاول مجددًا.'; return 'تعذر تحميل المنتجات حاليًا. حاول مجددًا.' }
 function authErrorMessage(error: unknown) { const code = typeof error === 'object' && error && 'code' in error ? String((error as { code: string }).code) : ''; console.error('Firebase Authentication error:', code || error); switch (code) { case 'auth/operation-not-allowed': return 'إنشاء الحساب بالبريد وكلمة المرور غير مفعّل في Firebase. فعّل مزود Email/Password من Authentication ثم Sign-in method.'; case 'auth/email-already-in-use': return 'هذا البريد مستخدم من قبل. جرّب تسجيل الدخول بدل إنشاء حساب جديد.'; case 'auth/invalid-email': return 'أدخل بريدًا إلكترونيًا صحيحًا.'; case 'auth/weak-password': return 'كلمة المرور ضعيفة. استخدم 6 أحرف أو أكثر.'; case 'auth/network-request-failed': return 'تعذر الاتصال بـ Firebase. تحقق من الإنترنت وحاول مجددًا.'; case 'auth/too-many-requests': return 'تمت محاولات كثيرة. انتظر قليلًا ثم حاول مجددًا.'; default: return 'تعذر إنشاء الحساب. تحقق من البريد وكلمة المرور وإعدادات Firebase.' } }
 
@@ -363,7 +389,8 @@ function renderAuth(error = '', signUp = false) {
 
 function renderProductsShell() {
   applyTheme(settings.darkMode)
-  appRoot.innerHTML = `<main class="products-page"><header class="topbar"><div class="search-box">${svg('search')}<input id="search" type="search" placeholder="ابحث عن منتج..." autocomplete="off"></div><button class="icon-button" id="add-product" aria-label="إضافة منتج">${svg('plus')}</button><button class="icon-button topbar-install hidden" id="install-app-app" type="button" aria-label="تثبيت التطبيق" title="تثبيت التطبيق">${svg('download')}</button><button class="icon-button invoice-button" id="open-invoice" type="button" aria-label="فتح حساب فاتورة" title="حساب فاتورة"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6M9 16h3"/></svg></button><button class="icon-button" id="open-settings" aria-label="الإعدادات">${svg('settings')}</button></header><nav class="category-bar" id="category-bar" aria-label="الفئات"></nav><section class="products-list" id="products-list"></section><button class="load-more-products hidden" id="load-more-products" type="button"></button><div class="quick-nav" id="quick-nav"><button id="scroll-top" aria-label="إلى الأعلى">${svg('arrowUp')}</button><button id="scroll-bottom" aria-label="إلى الأسفل">${svg('arrowDown')}</button></div></main>`
+  appRoot.innerHTML = `<main class="products-page"><header class="topbar"><div class="search-box">${svg('search')}<input id="search" type="search" placeholder="ابحث عن منتج..." autocomplete="off"></div><button class="icon-button" id="add-product" aria-label="إضافة منتج">${svg('plus')}</button><button class="icon-button topbar-install hidden" id="install-app-app" type="button" aria-label="تثبيت التطبيق" title="تثبيت التطبيق">${svg('download')}</button><button class="icon-button invoice-button" id="open-invoice" type="button" aria-label="فتح حساب فاتورة" title="حساب فاتورة"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6M9 16h3"/></svg></button><button class="icon-button" id="open-settings" aria-label="الإعدادات">${svg('settings')}</button></header><p class="offline-status" id="offline-status" role="status" aria-live="polite" hidden></p><nav class="category-bar" id="category-bar" aria-label="الفئات"></nav><section class="products-list" id="products-list"></section><button class="load-more-products hidden" id="load-more-products" type="button"></button><div class="quick-nav" id="quick-nav"><button id="scroll-top" aria-label="إلى الأعلى">${svg('arrowUp')}</button><button id="scroll-bottom" aria-label="إلى الأسفل">${svg('arrowDown')}</button></div></main>`
+  updateOfflineStatus()
   document.querySelector('.products-page')?.insertAdjacentHTML('beforeend', developerFooter())
   document.querySelector<HTMLInputElement>('#search')!.addEventListener('input', () => { productDisplayLimit = productPageSize; updateProductList() })
   document.querySelector('#add-product')!.addEventListener('click', renderAddModal)
@@ -473,6 +500,10 @@ function showProductImage(imageUrl: string, productName: string, returnFocus?: H
 }
 async function toggleFavorite(id: string) {
   if (!currentUser || !settings.favoritesEnabled) return
+  if (isFirestoreReadOnly()) {
+    showToast(offlineReadOnlyMessage)
+    return
+  }
   const product = products.find((item) => item.id === id)
   if (!product) return
   const isFavorite = !product.isFavorite
@@ -480,6 +511,7 @@ async function toggleFavorite(id: string) {
   updateCategoryBar()
   updateProductList()
   try {
+    requireFirestoreWriteAccess()
     await updateDoc(doc(db, 'users', dataUserId, 'products', id), { isFavorite })
   } catch (favoriteError) {
     product.isFavorite = !isFavorite
@@ -1362,10 +1394,12 @@ function renderSingleProductForm(content: HTMLElement, element: HTMLElement) {
     const button = content.querySelector<HTMLButtonElement>('button[type="submit"]')!
     button.disabled = true
     try {
+      requireFirestoreWriteAccess()
       const htmlForm = event.currentTarget as HTMLFormElement
       const uploadStatus = htmlForm.querySelector<HTMLElement>('.product-image-upload-status')!
       const stagedUrl = await uploadStagedProductImage(htmlForm, uploadStatus)
       const finalImageUrl = normalizeProductImageUrl(stagedUrl || imageUrlInput)
+      requireFirestoreWriteAccess()
       await addDoc(collection(db, 'users', dataUserId, 'products'), productDocumentData(name, priceInput, nextProductNumber(), categoryId, finalImageUrl))
       updateProductList()
       element.remove()
@@ -1472,16 +1506,18 @@ function renderBulkProductForm(content: HTMLElement, element: HTMLElement) {
     const saveButton = form.querySelector<HTMLButtonElement>('button[type="submit"]')!
     saveButton.disabled = true
     formError.textContent = ''
-    const batch = writeBatch(db)
-    let productNumber = nextProductNumber()
-    populatedRows.forEach((row) => {
-      const name = row.querySelector<HTMLInputElement>('.bulk-product-name')!.value.trim()
-      const priceInput = row.querySelector<HTMLInputElement>('.bulk-product-price')!.value.trim()
-      const categoryId = row.querySelector<HTMLInputElement>('input[name="categoryId"]')!.value || null
-      batch.set(doc(collection(db, 'users', dataUserId, 'products')), productDocumentData(name, priceInput, productNumber, categoryId))
-      productNumber += 1
-    })
     try {
+      requireFirestoreWriteAccess()
+      const batch = writeBatch(db)
+      let productNumber = nextProductNumber()
+      populatedRows.forEach((row) => {
+        const name = row.querySelector<HTMLInputElement>('.bulk-product-name')!.value.trim()
+        const priceInput = row.querySelector<HTMLInputElement>('.bulk-product-price')!.value.trim()
+        const categoryId = row.querySelector<HTMLInputElement>('input[name="categoryId"]')!.value || null
+        batch.set(doc(collection(db, 'users', dataUserId, 'products')), productDocumentData(name, priceInput, productNumber, categoryId))
+        productNumber += 1
+      })
+      requireFirestoreWriteAccess()
       await batch.commit()
       updateProductList()
       element.remove()
@@ -1522,10 +1558,12 @@ function renderEditModal(id: string) {
     const button = element.querySelector<HTMLButtonElement>('button[type="submit"]')!
     button.disabled = true
     try {
+      requireFirestoreWriteAccess()
       const htmlForm = event.currentTarget as HTMLFormElement
       const uploadStatus = htmlForm.querySelector<HTMLElement>('.product-image-upload-status')!
       const stagedUrl = await uploadStagedProductImage(htmlForm, uploadStatus)
       const finalImageUrl = normalizeProductImageUrl(stagedUrl || imageUrlInput)
+      requireFirestoreWriteAccess()
       await updateDoc(doc(db, 'users', dataUserId, 'products', id), {
         name,
         price: Number.isFinite(price) ? price : null,
@@ -1540,7 +1578,7 @@ function renderEditModal(id: string) {
   })
 }
 function nextProductNumber() { const numbers = products.filter((product) => product.storedNumber).map((product) => product.number); return (numbers.length ? Math.max(...numbers) : 0) + 1 }
-function renderDeleteModal(id: string) { const product = products.find((item) => item.id === id); if (!product || !currentUser) return; const element = modal(`<p class="eyebrow">تأكيد الحذف</p><h2>حذف ${escapeHtml(product.name)}؟</h2><p class="modal-copy">سيتم إزالة هذا المنتج من قائمتك.</p><p class="modal-error" id="modal-error"></p><div class="modal-actions"><button class="secondary-button" id="cancel-delete">إلغاء</button><button class="danger-button" id="confirm-delete">حذف المنتج</button></div>`); element.querySelector('#cancel-delete')!.addEventListener('click', () => element.remove()); element.querySelector('#confirm-delete')!.addEventListener('click', async () => { const button = element.querySelector<HTMLButtonElement>('#confirm-delete')!; button.disabled = true; try { await deleteDoc(doc(db, 'users', dataUserId, 'products', id)); products = products.filter((item) => item.id !== id); updateProductList(); element.remove() } catch (deleteError) { button.disabled = false; element.querySelector('#modal-error')!.textContent = friendlyError(deleteError) } }) }
+function renderDeleteModal(id: string) { const product = products.find((item) => item.id === id); if (!product || !currentUser) return; const element = modal(`<p class="eyebrow">تأكيد الحذف</p><h2>حذف ${escapeHtml(product.name)}؟</h2><p class="modal-copy">سيتم إزالة هذا المنتج من قائمتك.</p><p class="modal-error" id="modal-error"></p><div class="modal-actions"><button class="secondary-button" id="cancel-delete">إلغاء</button><button class="danger-button" id="confirm-delete">حذف المنتج</button></div>`); element.querySelector('#cancel-delete')!.addEventListener('click', () => element.remove()); element.querySelector('#confirm-delete')!.addEventListener('click', async () => { const button = element.querySelector<HTMLButtonElement>('#confirm-delete')!; button.disabled = true; try { requireFirestoreWriteAccess(); await deleteDoc(doc(db, 'users', dataUserId, 'products', id)); products = products.filter((item) => item.id !== id); updateProductList(); element.remove() } catch (deleteError) { button.disabled = false; element.querySelector('#modal-error')!.textContent = friendlyError(deleteError) } }) }
 function openUsagePolicyDialog(returnFocus: HTMLElement | null = null) {
     const policyDialog = document.createElement('dialog')
     policyDialog.className = 'privacy-policy-dialog'
@@ -1771,7 +1809,7 @@ function renderSettingsNew() {
         }
         settings = next
         saveCachedSettings(dataUserId, settings)
-        try { await setDoc(doc(db, 'users', dataUserId), next, { merge: true }) } catch { /* Keep local settings. */ }
+        try { if (!isFirestoreReadOnly()) await setDoc(doc(db, 'users', dataUserId), next, { merge: true }) } catch { /* Keep local settings. */ }
         updateProductList()
         element.remove()
       })
@@ -1810,13 +1848,13 @@ function renderSettingsNew() {
       settings = { ...settings, darkMode: darkModeToggle.checked }
       applyTheme(settings.darkMode)
       saveCachedSettings(dataUserId, settings)
-      try { await setDoc(doc(db, 'users', dataUserId), settings, { merge: true }) } catch { /* Keep local state. */ }
+      try { if (!isFirestoreReadOnly()) await setDoc(doc(db, 'users', dataUserId), settings, { merge: true }) } catch { /* Keep local state. */ }
     })
     favoritesToggle.addEventListener('change', async () => {
       settings = { ...settings, favoritesEnabled: favoritesToggle.checked }
       if (!settings.favoritesEnabled) favoritesFilterActive = false
       saveCachedSettings(dataUserId, settings)
-      try { await setDoc(doc(db, 'users', dataUserId), settings, { merge: true }) } catch { /* Keep local state. */ }
+      try { if (!isFirestoreReadOnly()) await setDoc(doc(db, 'users', dataUserId), settings, { merge: true }) } catch { /* Keep local state. */ }
       updateCategoryBar()
       updateProductList()
     })
@@ -2230,6 +2268,7 @@ function bindCloudinarySettingsPanel(content: HTMLElement) {
     saveButton.disabled = true
     status.textContent = 'جارٍ حفظ إعدادات الرفع...'
     try {
+      requireFirestoreWriteAccess()
       await setDoc(userCloudinarySettingsRef(user, ownerId), config, { merge: true })
       if (!isCurrentPanel()) return
       status.textContent = 'تم حفظ إعدادات الرفع لهذا المستخدم.'
@@ -3384,6 +3423,7 @@ function renderCategoriesTab(content: HTMLElement) {
     const button = content.querySelector<HTMLButtonElement>('button[type="submit"]')!;
     button.disabled = true;
     try {
+      requireFirestoreWriteAccess()
       const duplicate = await getDocs(query(collection(db, 'users', dataUserId, 'categories'), where('name', '==', name)));
       if (!duplicate.empty) {
         error.textContent = 'هذه الفئة موجودة بالفعل.';
@@ -3391,6 +3431,7 @@ function renderCategoriesTab(content: HTMLElement) {
         button.disabled = false;
         return;
       }
+      requireFirestoreWriteAccess()
       await addDoc(collection(db, 'users', dataUserId, 'categories'), { name });
       renderCategoriesTab(content);
     } catch (categoryError) {
@@ -3408,9 +3449,114 @@ function renderCategoriesTab(content: HTMLElement) {
   }));
 }
 function categoryProductCount(categoryId: string) { return products.filter((product) => product.categoryId === categoryId).length }
-function renderCategoryManagement(id: string) { const category = categories.find((item) => item.id === id); if (!category || !currentUser) return; const element = modal(`<button class="modal-close" aria-label="إغلاق">${svg('close')}</button><p class="eyebrow">إدارة الفئة</p><h2>${escapeHtml(category.name)}</h2><form id="rename-category"><label>اسم الفئة<input name="name" maxlength="50" required value="${escapeHtml(category.name)}"></label><p class="modal-error" id="modal-error"></p><button class="primary-button" type="submit">حفظ الاسم</button></form><button class="danger-button category-delete" id="delete-category">حذف الفئة</button>`); element.querySelector('.modal-close')!.addEventListener('click', () => element.remove()); element.querySelector<HTMLFormElement>('#rename-category')!.addEventListener('submit', async (event) => { event.preventDefault(); const name = String(new FormData(event.currentTarget as HTMLFormElement).get('name')).trim(); const error = element.querySelector('#modal-error')!; if (!name) { error.textContent = 'أدخل اسم الفئة.'; return } const normalizedName = name.toLocaleLowerCase('ar'); if (categories.some((item) => item.id !== id && item.name.toLocaleLowerCase('ar') === normalizedName)) { error.textContent = 'هذه الفئة موجودة بالفعل.'; return } const button = element.querySelector<HTMLButtonElement>('button[type="submit"]')!; button.disabled = true; try { const duplicate = await getDocs(query(collection(db, 'users', dataUserId, 'categories'), where('name', '==', name))); if (duplicate.docs.some((item) => item.id !== id)) { error.textContent = 'هذه الفئة موجودة بالفعل.'; button.disabled = false; return } await updateDoc(doc(db, 'users', dataUserId, 'categories', id), { name }); const localCategory = categories.find((item) => item.id === id); if (localCategory) localCategory.name = name; categories.sort((a, b) => a.name.localeCompare(b.name, 'ar')); document.querySelectorAll<HTMLButtonElement>(`.category-name[data-manage="${id}"]`).forEach((nameButton) => { nameButton.innerHTML = `${escapeHtml(name)} <span>${categoryProductCount(id)} منتج</span>` }); updateCategoryBar(); updateProductList(); element.remove() } catch (renameError) { button.disabled = false; error.textContent = friendlyError(renameError) } }); element.querySelector('#delete-category')!.addEventListener('click', () => renderCategoryDeleteConfirmation(id, element)) }
-function renderCategoryDeleteConfirmation(id: string, parent: HTMLElement) { const category = categories.find((item) => item.id === id); if (!category || !currentUser) return; const element = modal(`<p class="eyebrow">تأكيد الحذف</p><h2>حذف فئة ${escapeHtml(category.name)}؟</h2><p class="modal-copy">ستصبح المنتجات التابعة لها بدون فئة، ولن يتم حذف المنتجات.</p><p class="modal-error" id="modal-error"></p><div class="modal-actions"><button class="secondary-button" id="cancel-category-delete">إلغاء</button><button class="danger-button" id="confirm-category-delete">حذف الفئة</button></div>`); element.querySelector('#cancel-category-delete')!.addEventListener('click', () => element.remove()); element.querySelector('#confirm-category-delete')!.addEventListener('click', async () => { const button = element.querySelector<HTMLButtonElement>('#confirm-category-delete')!; button.disabled = true; try { const affected = products.filter((product) => product.categoryId === id); if (!affected.length) await deleteDoc(doc(db, 'users', dataUserId, 'categories', id)); for (let index = 0; index < affected.length; index += 499) { const batch = writeBatch(db); affected.slice(index, index + 499).forEach((product) => batch.update(doc(db, 'users', dataUserId, 'products', product.id), { categoryId: null })); if (index + 499 >= affected.length) batch.delete(doc(db, 'users', dataUserId, 'categories', id)); await batch.commit() } categories = categories.filter((item) => item.id !== id); if (selectedCategoryId === id) selectedCategoryId = 'all'; document.querySelector<HTMLElement>(`.category-row[data-manage="${id}"]`)?.remove(); element.remove(); parent.remove(); updateCategoryBar(); updateProductList() } catch (deleteError) { button.disabled = false; element.querySelector('#modal-error')!.textContent = friendlyError(deleteError) } }) }
-function renderBulkModal(categoryId: string) { if (!currentUser) return; const available = () => products.filter((product) => !product.categoryId); const element = modal(`<button class="modal-close" aria-label="إغلاق">${svg('close')}</button><p class="eyebrow">إضافة منتجات</p><h2>${escapeHtml(categories.find((category) => category.id === categoryId)?.name || '')}</h2><input id="bulk-search" type="search" placeholder="ابحث عن منتج..."><div id="bulk-list" class="bulk-list"></div><p class="modal-error" id="modal-error"></p><button class="primary-button" id="save-bulk">إضافة المحدد</button>`); const list = element.querySelector<HTMLElement>('#bulk-list')!; const renderList = () => { const term = element.querySelector<HTMLInputElement>('#bulk-search')!.value.trim().toLocaleLowerCase('ar'); list.innerHTML = available().filter((product) => product.name.toLocaleLowerCase('ar').includes(term)).map((product) => `<label class="bulk-item"><input type="checkbox" value="${product.id}"><span>${escapeHtml(product.name)}</span></label>`).join('') || '<p class="empty-copy">لا توجد منتجات غير مصنفة.</p>' }; element.querySelector('.modal-close')!.addEventListener('click', () => element.remove()); element.querySelector('#bulk-search')!.addEventListener('input', renderList); element.querySelector('#save-bulk')!.addEventListener('click', async () => { const ids = [...element.querySelectorAll<HTMLInputElement>('#bulk-list input:checked')].map((input) => input.value); if (!ids.length) { element.querySelector('#modal-error')!.textContent = 'اختر منتجًا واحدًا على الأقل.'; return } const batch = writeBatch(db); ids.filter((id) => available().some((product) => product.id === id)).forEach((id) => batch.update(doc(db, 'users', dataUserId, 'products', id), { categoryId })); const button = element.querySelector<HTMLButtonElement>('#save-bulk')!; button.disabled = true; try { await batch.commit(); element.remove() } catch (bulkError) { button.disabled = false; element.querySelector('#modal-error')!.textContent = friendlyError(bulkError) } }); renderList() }
+function renderCategoryManagement(id: string) {
+  const category = categories.find((item) => item.id === id)
+  if (!category || !currentUser) return
+  const element = modal(`<button class="modal-close" aria-label="إغلاق">${svg('close')}</button><p class="eyebrow">إدارة الفئة</p><h2>${escapeHtml(category.name)}</h2><form id="rename-category"><label>اسم الفئة<input name="name" maxlength="50" required value="${escapeHtml(category.name)}"></label><p class="modal-error" id="modal-error"></p><button class="primary-button" type="submit">حفظ الاسم</button></form><button class="danger-button category-delete" id="delete-category">حذف الفئة</button>`)
+  element.querySelector('.modal-close')!.addEventListener('click', () => element.remove())
+  element.querySelector<HTMLFormElement>('#rename-category')!.addEventListener('submit', async (event) => {
+    event.preventDefault()
+    const name = String(new FormData(event.currentTarget as HTMLFormElement).get('name')).trim()
+    const error = element.querySelector('#modal-error')!
+    if (!name) { error.textContent = 'أدخل اسم الفئة.'; return }
+    const normalizedName = name.toLocaleLowerCase('ar')
+    if (categories.some((item) => item.id !== id && item.name.toLocaleLowerCase('ar') === normalizedName)) {
+      error.textContent = 'هذه الفئة موجودة بالفعل.'
+      return
+    }
+    const button = element.querySelector<HTMLButtonElement>('button[type="submit"]')!
+    button.disabled = true
+    try {
+      requireFirestoreWriteAccess()
+      const duplicate = await getDocs(query(collection(db, 'users', dataUserId, 'categories'), where('name', '==', name)))
+      if (duplicate.docs.some((item) => item.id !== id)) {
+        error.textContent = 'هذه الفئة موجودة بالفعل.'
+        button.disabled = false
+        return
+      }
+      requireFirestoreWriteAccess()
+      await updateDoc(doc(db, 'users', dataUserId, 'categories', id), { name })
+      const localCategory = categories.find((item) => item.id === id)
+      if (localCategory) localCategory.name = name
+      categories.sort((a, b) => a.name.localeCompare(b.name, 'ar'))
+      document.querySelectorAll<HTMLButtonElement>(`.category-name[data-manage="${id}"]`).forEach((nameButton) => {
+        nameButton.innerHTML = `${escapeHtml(name)} <span>${categoryProductCount(id)} منتج</span>`
+      })
+      updateCategoryBar()
+      updateProductList()
+      element.remove()
+    } catch (renameError) {
+      button.disabled = false
+      error.textContent = friendlyError(renameError)
+    }
+  })
+  element.querySelector('#delete-category')!.addEventListener('click', () => renderCategoryDeleteConfirmation(id, element))
+}
+function renderCategoryDeleteConfirmation(id: string, parent: HTMLElement) {
+  const category = categories.find((item) => item.id === id)
+  if (!category || !currentUser) return
+  const element = modal(`<p class="eyebrow">تأكيد الحذف</p><h2>حذف فئة ${escapeHtml(category.name)}؟</h2><p class="modal-copy">ستصبح المنتجات التابعة لها بدون فئة، ولن يتم حذف المنتجات.</p><p class="modal-error" id="modal-error"></p><div class="modal-actions"><button class="secondary-button" id="cancel-category-delete">إلغاء</button><button class="danger-button" id="confirm-category-delete">حذف الفئة</button></div>`)
+  element.querySelector('#cancel-category-delete')!.addEventListener('click', () => element.remove())
+  element.querySelector('#confirm-category-delete')!.addEventListener('click', async () => {
+    const button = element.querySelector<HTMLButtonElement>('#confirm-category-delete')!
+    button.disabled = true
+    try {
+      requireFirestoreWriteAccess()
+      const affected = products.filter((product) => product.categoryId === id)
+      if (!affected.length) {
+        requireFirestoreWriteAccess()
+        await deleteDoc(doc(db, 'users', dataUserId, 'categories', id))
+      }
+      for (let index = 0; index < affected.length; index += 499) {
+        const batch = writeBatch(db)
+        affected.slice(index, index + 499).forEach((product) => batch.update(doc(db, 'users', dataUserId, 'products', product.id), { categoryId: null }))
+        if (index + 499 >= affected.length) batch.delete(doc(db, 'users', dataUserId, 'categories', id))
+        requireFirestoreWriteAccess()
+        await batch.commit()
+      }
+      categories = categories.filter((item) => item.id !== id)
+      if (selectedCategoryId === id) selectedCategoryId = 'all'
+      document.querySelector<HTMLElement>(`.category-row[data-manage="${id}"]`)?.remove()
+      element.remove()
+      parent.remove()
+      updateCategoryBar()
+      updateProductList()
+    } catch (deleteError) {
+      button.disabled = false
+      element.querySelector('#modal-error')!.textContent = friendlyError(deleteError)
+    }
+  })
+}
+function renderBulkModal(categoryId: string) {
+  if (!currentUser) return
+  const available = () => products.filter((product) => !product.categoryId)
+  const element = modal(`<button class="modal-close" aria-label="إغلاق">${svg('close')}</button><p class="eyebrow">إضافة منتجات</p><h2>${escapeHtml(categories.find((category) => category.id === categoryId)?.name || '')}</h2><input id="bulk-search" type="search" placeholder="ابحث عن منتج..."><div id="bulk-list" class="bulk-list"></div><p class="modal-error" id="modal-error"></p><button class="primary-button" id="save-bulk">إضافة المحدد</button>`)
+  const list = element.querySelector<HTMLElement>('#bulk-list')!
+  const renderList = () => {
+    const term = element.querySelector<HTMLInputElement>('#bulk-search')!.value.trim().toLocaleLowerCase('ar')
+    list.innerHTML = available().filter((product) => product.name.toLocaleLowerCase('ar').includes(term)).map((product) => `<label class="bulk-item"><input type="checkbox" value="${product.id}"><span>${escapeHtml(product.name)}</span></label>`).join('') || '<p class="empty-copy">لا توجد منتجات غير مصنفة.</p>'
+  }
+  element.querySelector('.modal-close')!.addEventListener('click', () => element.remove())
+  element.querySelector('#bulk-search')!.addEventListener('input', renderList)
+  element.querySelector('#save-bulk')!.addEventListener('click', async () => {
+    const ids = [...element.querySelectorAll<HTMLInputElement>('#bulk-list input:checked')].map((input) => input.value)
+    if (!ids.length) { element.querySelector('#modal-error')!.textContent = 'اختر منتجًا واحدًا على الأقل.'; return }
+    const button = element.querySelector<HTMLButtonElement>('#save-bulk')!
+    button.disabled = true
+    try {
+      requireFirestoreWriteAccess()
+      const batch = writeBatch(db)
+      ids.filter((id) => available().some((product) => product.id === id)).forEach((id) => batch.update(doc(db, 'users', dataUserId, 'products', id), { categoryId }))
+      requireFirestoreWriteAccess()
+      await batch.commit()
+      element.remove()
+    } catch (bulkError) {
+      button.disabled = false
+      element.querySelector('#modal-error')!.textContent = friendlyError(bulkError)
+    }
+  })
+  renderList()
+}
 
 function isAuthSessionCurrent(user: User, ownerId: string, sessionId: number) {
   return currentUser?.uid === user.uid && dataUserId === ownerId && authSessionId === sessionId
@@ -3441,6 +3587,9 @@ async function startAuth() {
       authSessionId += 1
       closeSessionInterfaces()
     }
+    productsSnapshotFromCache = true
+    categoriesSnapshotFromCache = true
+    updateOfflineStatus()
     currentUser = user
     dataUserId = nextDataUserId
     const sessionId = authSessionId
@@ -3465,15 +3614,27 @@ async function startAuth() {
     renderProductsShell()
     notifyAutoBackupDue(user.uid)
     const productsQuery = query(collection(db, 'users', nextDataUserId, 'products'))
-    unsubscribeProducts = onSnapshot(productsQuery, (snapshot) => {
+    unsubscribeProducts = onSnapshot(productsQuery, { includeMetadataChanges: true }, (snapshot) => {
+      productsSnapshotFromCache = snapshot.metadata.fromCache
+      updateOfflineStatus()
       products = snapshot.docs.map((item) => parseProduct(item.id, item.data())).filter((item): item is Product => item !== null).sort(arabicSort)
       updateProductList()
-    }, (error) => renderProductsError(error))
+    }, (error) => {
+      productsSnapshotFromCache = true
+      updateOfflineStatus()
+      renderProductsError(error)
+    })
     const categoriesQuery = query(collection(db, 'users', nextDataUserId, 'categories'))
-    unsubscribeCategories = onSnapshot(categoriesQuery, (snapshot) => {
+    unsubscribeCategories = onSnapshot(categoriesQuery, { includeMetadataChanges: true }, (snapshot) => {
+      categoriesSnapshotFromCache = snapshot.metadata.fromCache
+      updateOfflineStatus()
       categories = snapshot.docs.map((item) => parseCategory(item.id, item.data())).filter((item): item is Category => item !== null).sort((a, b) => a.name.localeCompare(b.name, 'ar'))
       updateCategoryBar()
       updateProductList()
+    }, (error) => {
+      categoriesSnapshotFromCache = true
+      updateOfflineStatus()
+      console.error('Failed to load categories:', error)
     })
   })
 }

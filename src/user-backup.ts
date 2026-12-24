@@ -10,6 +10,7 @@ import {
   writeBatch,
   type Firestore,
 } from 'firebase/firestore'
+import { requireFirestoreWriteAccess } from './offline-mode'
 
 export type BackupSettings = {
   syriaEnabled: boolean
@@ -758,8 +759,10 @@ async function writeDocuments(
 ): Promise<void> {
   for (let index = 0; index < batches.length; index += 1) {
     if (!isCurrent()) throw operationError('تغيّر الحساب أثناء الاستعادة؛ أُوقفت العملية لحماية البيانات.')
+    requireFirestoreWriteAccess()
     const batch = writeBatch(db)
     batches[index].forEach(({ id, data }) => batch.set(doc(db, 'users', ownerId, collectionName, id), data))
+    requireFirestoreWriteAccess()
     await batch.commit()
     onProgress(startPercent + Math.round((index + 1) / batches.length * span))
   }
@@ -778,9 +781,11 @@ async function deleteDocuments(
   const batchCount = Math.ceil(ids.length / firestoreBatchSize)
   for (let offset = 0; offset < ids.length; offset += firestoreBatchSize) {
     if (!isCurrent()) throw operationError('تغيّر الحساب أثناء الاستعادة؛ أُوقفت العملية لحماية البيانات.')
+    requireFirestoreWriteAccess()
     const chunk = ids.slice(offset, offset + firestoreBatchSize)
     const batch = writeBatch(db)
     chunk.forEach((id) => batch.delete(doc(db, 'users', ownerId, collectionName, id)))
+    requireFirestoreWriteAccess()
     await batch.commit()
     onProgress(startPercent + Math.round((offset / firestoreBatchSize + 1) / batchCount * span))
   }
@@ -827,12 +832,15 @@ export async function executeRestorePlan(
   } else if (plan.invoiceCounter !== null) {
     settingsUpdate.invoiceCounter = plan.invoiceCounter
   }
+  requireFirestoreWriteAccess()
   await setDoc(userRef, settingsUpdate, { merge: true })
   if (plan.cloudinaryAction.kind === 'set') {
+    requireFirestoreWriteAccess()
     await setDoc(doc(db, 'users', plan.ownerId, 'cloudinarySettings', plan.authUid), plan.cloudinaryAction.data, {
       merge: plan.mode === 'merge',
     })
   } else if (plan.cloudinaryAction.kind === 'delete') {
+    requireFirestoreWriteAccess()
     await deleteDoc(doc(db, 'users', plan.ownerId, 'cloudinarySettings', plan.authUid))
   }
   onProgress(90)

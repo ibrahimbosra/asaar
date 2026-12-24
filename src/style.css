@@ -192,6 +192,7 @@ input::placeholder { color: #aeb8c0; }
 .text-button { color: var(--teal); background: transparent; font-size: 13px; font-weight: 800; }
 .form-error, .modal-error { min-height: 17px; margin: 0; color: var(--coral); font-size: 12px; }
 .products-page { width: min(100% - 28px, 620px); margin: auto; padding: 0 0 70px; }
+.offline-status { margin: 0 0 10px; border: 1px solid #e8c873; border-radius: 10px; background: #fff7dc; color: #6b5318; padding: 9px 12px; font-size: 12px; line-height: 1.6; }
 .topbar { position: sticky; top: 0; z-index: 5; display: grid; grid-template-columns: minmax(0, 1fr) 42px 42px 42px; gap: 8px; padding: 13px 0 12px; background: #f5f7f9ee; backdrop-filter: blur(14px); }
 .topbar.with-install { grid-template-columns: minmax(0, 1fr) 42px 42px 42px 42px; }
 .search-box { display: flex; align-items: center; gap: 8px; min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: #fff; color: #82919d; padding: 0 12px; }
