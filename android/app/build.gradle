@@ -7,14 +7,41 @@ def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
+def androidVersionCode = (System.getenv('ANDROID_VERSION_CODE') ?: '2').toInteger()
+
+def releaseSigningValues = [
+    'ANDROID_KEYSTORE_PATH'     : System.getenv('ANDROID_KEYSTORE_PATH'),
+    'ANDROID_KEYSTORE_PASSWORD' : System.getenv('ANDROID_KEYSTORE_PASSWORD'),
+    'ANDROID_KEY_ALIAS'         : System.getenv('ANDROID_KEY_ALIAS'),
+    'ANDROID_KEY_PASSWORD'      : System.getenv('ANDROID_KEY_PASSWORD')
+]
+def missingReleaseSigningValues = releaseSigningValues.findAll { name, value -> !value?.trim() }.keySet()
+def validateReleaseSigning = tasks.register('validateReleaseSigning') {
+    doLast {
+        if (!missingReleaseSigningValues.isEmpty()) {
+            throw new GradleException("Cannot build a signed release APK. Missing environment variables: ${missingReleaseSigningValues.join(', ')}.")
+        }
+        if (!project.file(releaseSigningValues['ANDROID_KEYSTORE_PATH']).isFile()) {
+            throw new GradleException('Cannot build a signed release APK. ANDROID_KEYSTORE_PATH does not point to an existing keystore file.')
+        }
+    }
+}
+
+tasks.configureEach { task ->
+    def taskName = task.name.toLowerCase(Locale.ROOT)
+    if ((taskName.startsWith('assemble') || taskName.startsWith('package') || taskName.startsWith('bundle')) && taskName.contains('release')) {
+        task.dependsOn(validateReleaseSigning)
+    }
+}
+
 android {
     namespace = "com.ibrahimbosra.asaar"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
         applicationId "com.ibrahimbosra.asaar"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode androidVersionCode
+        versionName "1.1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -22,8 +49,21 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    if (missingReleaseSigningValues.isEmpty()) {
+        signingConfigs {
+            release {
+                storeFile file(releaseSigningValues['ANDROID_KEYSTORE_PATH'])
+                storePassword releaseSigningValues['ANDROID_KEYSTORE_PASSWORD']
+                keyAlias releaseSigningValues['ANDROID_KEY_ALIAS']
+                keyPassword releaseSigningValues['ANDROID_KEY_PASSWORD']
+            }
+        }
+    }
     buildTypes {
         release {
+            if (missingReleaseSigningValues.isEmpty()) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
