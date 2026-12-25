@@ -2786,10 +2786,18 @@ function openInvoiceHistoryEditor(
         </div>
         <button type="button" class="invoice-history-editor-close" aria-label="إغلاق">${svg('close')}</button>
       </header>
+      <section class="invoice-history-editor-contact">
+        <button type="button" class="invoice-history-editor-contact-toggle" aria-expanded="false" aria-controls="invoice-history-editor-contact-fields">
+          <span>بيانات الزبون والمنظّم</span>
+          ${svg('arrowDown')}
+        </button>
+        <div class="invoice-history-editor-contact-fields" id="invoice-history-editor-contact-fields" hidden>
+          <label>اسم الزبون<input class="invoice-history-edit-customer" type="text" maxlength="80" value="${escapeHtml(original.customerName)}"></label>
+          <label>رقم الهاتف<input class="invoice-history-edit-phone" type="tel" maxlength="24" value="${escapeHtml(original.customerPhone)}"></label>
+          <label>منظّم الفاتورة<input class="invoice-history-edit-organizer" type="text" maxlength="80" value="${escapeHtml(original.organizerName)}"></label>
+        </div>
+      </section>
       <div class="invoice-history-editor-body">
-        <label>اسم الزبون<input class="invoice-history-edit-customer" type="text" maxlength="80" value="${escapeHtml(original.customerName)}"></label>
-        <label>رقم الهاتف<input class="invoice-history-edit-phone" type="tel" maxlength="24" value="${escapeHtml(original.customerPhone)}"></label>
-        <label>منظّم الفاتورة<input class="invoice-history-edit-organizer" type="text" maxlength="80" value="${escapeHtml(original.organizerName)}"></label>
         <div class="invoice-history-edit-items">
           ${original.items.map((item, index) => `
             <div class="invoice-history-edit-item" data-history-edit-item="${index}" data-history-item-id="${escapeHtml(item.productId)}">
@@ -2800,31 +2808,44 @@ function openInvoiceHistoryEditor(
             </div>
           `).join('')}
         </div>
-        <button type="button" class="secondary-button invoice-history-edit-add">إضافة صنف</button>
-        <label>صيغة إعادة التصدير
-          <select class="invoice-history-edit-format">
-            <option value="image-high" ${original.outputFormat === 'image-high' ? 'selected' : ''}>صورة فائقة الجودة</option>
-            <option value="image" ${original.outputFormat === 'image' ? 'selected' : ''}>صورة PNG</option>
-            <option value="excel" ${original.outputFormat === 'excel' ? 'selected' : ''}>ملف Excel</option>
-          </select>
-        </label>
-        <p class="invoice-history-edit-error" role="alert"></p>
       </div>
-      <footer class="invoice-history-detail-actions">
-        <button type="button" class="secondary-button invoice-history-editor-cancel">إلغاء</button>
-        <button type="button" class="primary-button invoice-history-editor-confirm">حفظ التعديل</button>
+      <footer class="invoice-history-editor-footer">
+        <p class="invoice-history-edit-error" role="alert"></p>
+        <button type="button" class="secondary-button invoice-history-edit-add">إضافة صنف</button>
+        <div class="invoice-history-editor-actions">
+          <button type="button" class="secondary-button invoice-history-editor-cancel">إلغاء</button>
+          <button type="button" class="primary-button invoice-history-editor-confirm">حفظ التعديل</button>
+        </div>
       </footer>
     </section>
   `
+  const contactPanel = backdrop.querySelector<HTMLElement>('.invoice-history-editor-contact')!
+  const contactToggle = backdrop.querySelector<HTMLButtonElement>('.invoice-history-editor-contact-toggle')!
+  const contactFields = backdrop.querySelector<HTMLElement>('.invoice-history-editor-contact-fields')!
+  const collapseContact = () => {
+    contactToggle.setAttribute('aria-expanded', 'false')
+    contactFields.hidden = true
+  }
+  const handleContactOutsideClick = (event: MouseEvent) => {
+    if (event.target instanceof Node && contactPanel.contains(event.target)) return
+    collapseContact()
+  }
   const close = () => {
     if (saving && isCurrentEditor()) return
     document.removeEventListener('keydown', handleKeydown)
+    document.removeEventListener('click', handleContactOutsideClick)
     window.removeEventListener('asaar:session-invalidated', close)
     backdrop.remove()
   }
   const handleKeydown = (event: KeyboardEvent) => {
     if (event.key === 'Escape' && !document.querySelector('.invoice-export-preview-backdrop')) close()
   }
+  contactToggle.addEventListener('click', () => {
+    const isExpanded = contactToggle.getAttribute('aria-expanded') === 'true'
+    contactToggle.setAttribute('aria-expanded', String(!isExpanded))
+    contactFields.hidden = isExpanded
+  })
+  document.addEventListener('click', handleContactOutsideClick)
   backdrop.querySelector<HTMLButtonElement>('.invoice-history-editor-close')!.addEventListener('click', close)
   backdrop.querySelector<HTMLButtonElement>('.invoice-history-editor-cancel')!.addEventListener('click', close)
   backdrop.querySelectorAll<HTMLButtonElement>('[data-history-edit-remove]').forEach((removeButton) => {
@@ -3153,11 +3174,6 @@ function openInvoiceHistoryEditor(
       discount.amount = Math.min(invoiceTotal, original.currency === 'syp' ? Math.round(rawAmount) : Number(rawAmount.toFixed(2)))
       if (!discount.amount) discount = null
     }
-    const outputFormat = backdrop.querySelector<HTMLSelectElement>('.invoice-history-edit-format')!.value
-    if (outputFormat !== 'image' && outputFormat !== 'image-high' && outputFormat !== 'excel') {
-      error.textContent = 'اختر صيغة تصدير صالحة.'
-      return
-    }
     const updated: InvoiceHistoryDetail = {
       ...original,
       customerName: backdrop.querySelector<HTMLInputElement>('.invoice-history-edit-customer')!.value.trim(),
@@ -3172,7 +3188,6 @@ function openInvoiceHistoryEditor(
       changeLogStartRevision: original.changeLogStartRevision || Math.max(2, original.revision),
       discount,
       items,
-      outputFormat,
     }
     const formatAmount = (value: number) => original.currency === 'syp' ? `${syp(value)} ل.س` : `${money(value)} $`
     const updatedDescriptions = invoiceHistoryChangeEvents(original, updated, formatAmount)
