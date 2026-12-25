@@ -74,6 +74,7 @@ let pendingOfflineInvoiceCount = 0
 let offlineInvoiceStorageNotice = ''
 let offlineInvoiceRangeNotice = ''
 let offlineInvoiceSyncNotice = ''
+let offlineInvoiceRangeReady = false
 const offlineInvoiceReservations = new Map<string, Promise<void>>()
 const offlineInvoiceSyncs = new Map<string, Promise<void>>()
 let deferredInstall: BeforeInstallPromptEvent | null = null
@@ -388,13 +389,24 @@ function saveOfflineInvoiceState(ownerId: string, value: OfflineInvoiceState) {
 }
 function allocateOfflineInvoiceNumber(ownerId: string): string {
   const state = loadOfflineInvoiceState(ownerId)
-  if (state.nextNumber > state.rangeEnd) throw new Error(offlineInvoiceRangeRequiredMessage)
+  if (state.nextNumber > state.rangeEnd) {
+    if (dataUserId === ownerId) {
+      offlineInvoiceRangeReady = false
+      offlineInvoiceRangeNotice = offlineInvoiceRangeRequiredMessage
+      updateOfflineStatus()
+    }
+    throw new Error(offlineInvoiceRangeRequiredMessage)
+  }
   const number = `OFF-${String(state.nextNumber).padStart(5, '0')}`
   state.nextNumber += 1
   state.pending.push({ number, issuedAt: new Date().toISOString() })
   saveOfflineInvoiceState(ownerId, state)
   if (dataUserId === ownerId) {
     pendingOfflineInvoiceCount = state.pending.length
+    offlineInvoiceRangeReady = state.nextNumber <= state.rangeEnd
+    offlineInvoiceRangeNotice = offlineInvoiceRangeReady
+      ? ''
+      : 'انتهت أرقام الفواتير دون اتصال. اتصل بالإنترنت لتجهيز نطاق جديد.'
     updateOfflineStatus()
   }
   return number
@@ -406,7 +418,18 @@ function reserveOfflineInvoiceRange(ownerId: string): Promise<void> {
   let reservation!: Promise<void>
   reservation = Promise.resolve().then(async () => {
     const state = loadOfflineInvoiceState(ownerId)
-    if (state.nextNumber <= state.rangeEnd) return
+    if (state.nextNumber <= state.rangeEnd) {
+      if (dataUserId === ownerId) {
+        offlineInvoiceRangeReady = true
+        updateOfflineStatus()
+      }
+      return
+    }
+    if (dataUserId === ownerId) {
+      offlineInvoiceRangeReady = false
+      offlineInvoiceRangeNotice = 'جارٍ تجهيز أرقام الفواتير دون اتصال...'
+      updateOfflineStatus()
+    }
     const ownerRef = doc(db, 'users', ownerId)
     const range = await runTransaction(db, async (transaction) => {
       const snapshot = await transaction.get(ownerRef)
@@ -429,12 +452,14 @@ function reserveOfflineInvoiceRange(ownerId: string): Promise<void> {
     }
     if (dataUserId === ownerId) {
       pendingOfflineInvoiceCount = latestState.pending.length
+      offlineInvoiceRangeReady = latestState.nextNumber <= latestState.rangeEnd
       offlineInvoiceRangeNotice = ''
       updateOfflineStatus()
     }
   }).catch((error: unknown) => {
     console.error('Failed to reserve an offline invoice number range:', error)
     if (dataUserId === ownerId) {
+      offlineInvoiceRangeReady = false
       offlineInvoiceRangeNotice = 'تعذر تجهيز أرقام الفواتير دون اتصال. ستبقى الفواتير العادية متاحة عند الاتصال.'
       updateOfflineStatus()
     }
@@ -501,6 +526,11 @@ function updateOfflineStatus() {
     offlineInvoiceStorageNotice,
     offlineInvoiceRangeNotice,
     offlineInvoiceSyncNotice,
+    !offlineInvoiceRangeReady && !offlineInvoiceRangeNotice
+      ? isFirestoreReadOnly()
+        ? offlineInvoiceRangeRequiredMessage
+        : 'جارٍ تجهيز أرقام الفواتير دون اتصال...'
+      : '',
     pendingOfflineInvoiceCount && !offlineInvoiceSyncNotice
       ? `هناك ${pendingOfflineInvoiceCount} من أرقام الفواتير دون اتصال بانتظار المزامنة.`
       : '',
@@ -3828,9 +3858,12 @@ async function startAuth() {
     offlineInvoiceStorageNotice = ''
     offlineInvoiceRangeNotice = ''
     offlineInvoiceSyncNotice = ''
+    offlineInvoiceRangeReady = false
     if (user) {
       try {
-        pendingOfflineInvoiceCount = loadOfflineInvoiceState(nextDataUserId).pending.length
+        const invoiceState = loadOfflineInvoiceState(nextDataUserId)
+        pendingOfflineInvoiceCount = invoiceState.pending.length
+        offlineInvoiceRangeReady = invoiceState.nextNumber <= invoiceState.rangeEnd
       } catch {
         offlineInvoiceStorageNotice = 'تعذر قراءة أرقام الفواتير المحفوظة دون اتصال.'
       }
