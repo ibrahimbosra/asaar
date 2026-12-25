@@ -823,7 +823,7 @@ function cancelSessionImageUploads() {
 function closeSessionInterfaces() {
   cancelSessionImageUploads()
   window.dispatchEvent(new Event('asaar:session-invalidated'))
-  document.querySelectorAll<HTMLElement>('.modal-backdrop, .invoice-price-editor-backdrop, .invoice-customer-export-backdrop, .image-viewer-backdrop, .privacy-policy-dialog, #app-toast').forEach((element) => element.remove())
+  document.querySelectorAll<HTMLElement>('.modal-backdrop, .invoice-price-editor-backdrop, .invoice-customer-export-backdrop, .invoice-export-preview-backdrop, .image-viewer-backdrop, .privacy-policy-dialog, #app-toast').forEach((element) => element.remove())
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = undefined
 }
@@ -873,10 +873,10 @@ function enableBackExitConfirmation() {
       policyDialog.close()
       return true
     }
-    const overlays = document.querySelectorAll<HTMLElement>('.modal-backdrop, .invoice-price-editor-backdrop, .invoice-customer-export-backdrop, .image-viewer-backdrop')
+    const overlays = document.querySelectorAll<HTMLElement>('.modal-backdrop, .invoice-price-editor-backdrop, .invoice-customer-export-backdrop, .invoice-export-preview-backdrop, .image-viewer-backdrop')
     const overlay = overlays[overlays.length - 1]
     if (!overlay) return false
-    const closeButton = overlay.querySelector<HTMLButtonElement>('.modal-close, .invoice-price-editor-close, .invoice-price-editor-cancel, .invoice-customer-export-close, .invoice-customer-export-cancel, .image-viewer-close, #cancel-delete, #cancel-category-delete, #cancel-app-exit')
+    const closeButton = overlay.querySelector<HTMLButtonElement>('.modal-close, .invoice-price-editor-close, .invoice-price-editor-cancel, .invoice-customer-export-close, .invoice-customer-export-cancel, .invoice-export-preview-close, .invoice-export-preview-back, .image-viewer-close, #cancel-delete, #cancel-category-delete, #cancel-app-exit')
     if (closeButton) closeButton.click()
     else overlay.click()
     return true
@@ -2939,8 +2939,8 @@ function renderInvoiceModal() {
         <div class="invoice-export-controls">
           <fieldset class="invoice-export-format">
             <legend>نوع التصدير</legend>
-            <label><input type="radio" name="invoice-export-format" value="image" checked> صورة PNG</label>
-            <label><input type="radio" name="invoice-export-format" value="image-high" aria-label="صورة فائقة الجودة"> صورة فائقة</label>
+            <label><input type="radio" name="invoice-export-format" value="image-high" aria-label="صورة فائقة الجودة" checked> صورة فائقة</label>
+            <label><input type="radio" name="invoice-export-format" value="image"> صورة PNG</label>
             <label><input type="radio" name="invoice-export-format" value="excel"> ملف Excel</label>
           </fieldset>
           <fieldset class="invoice-discount-options">
@@ -2961,7 +2961,7 @@ function renderInvoiceModal() {
         </div>
         <div class="invoice-customer-export-actions">
           <button type="button" class="secondary-button invoice-customer-export-cancel">إلغاء</button>
-          <button type="button" class="primary-button invoice-customer-export-confirm">تأكيد التصدير</button>
+          <button type="button" class="primary-button invoice-customer-export-confirm">معاينة الفاتورة</button>
         </div>
       </section>
     `
@@ -3043,23 +3043,40 @@ function renderInvoiceModal() {
       backdrop.remove()
     }
     const handleDialogKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeDialog()
+      if (event.key === 'Escape' && !document.querySelector('.invoice-export-preview-backdrop')) closeDialog()
     }
     backdrop.querySelector<HTMLButtonElement>('.invoice-customer-export-close')!.addEventListener('click', closeDialog)
     backdrop.querySelector<HTMLButtonElement>('.invoice-customer-export-cancel')!.addEventListener('click', closeDialog)
-    backdrop.querySelector<HTMLButtonElement>('.invoice-customer-export-confirm')!.addEventListener('click', () => {
+    const confirmButton = backdrop.querySelector<HTMLButtonElement>('.invoice-customer-export-confirm')!
+    confirmButton.addEventListener('click', () => {
       const customerName = nameInput.value.trim()
       const customerPhone = phoneInput.value.trim()
       const organizerName = organizerInput.value.trim()
       const activeDiscount = getActiveDiscount()
       const discount = activeDiscount ? { ...activeDiscount, printOnInvoice: printDiscountInput.checked } : null
       const format = backdrop.querySelector<HTMLInputElement>('input[name="invoice-export-format"]:checked')!.value
-      closeDialog()
-      if (format === 'excel') {
-        void exportInvoiceToExcel(button, invoiceType, exportQuantities, exportPriceOverrides, customerName, customerPhone, organizerName, discount, currency, getInvoiceNumber)
-      } else {
-        void exportInvoiceToImage(button, invoiceType, exportQuantities, exportPriceOverrides, customerName, customerPhone, organizerName, discount, currency, getInvoiceNumber, format === 'image-high' ? 2 : 1)
+      if (format !== 'image' && format !== 'image-high' && format !== 'excel') {
+        showToast('نوع تصدير الفاتورة غير صالح.')
+        return
       }
+      confirmButton.disabled = true
+      void previewAndExportInvoice(
+        button,
+        invoiceType,
+        exportQuantities,
+        exportPriceOverrides,
+        customerName,
+        customerPhone,
+        organizerName,
+        discount,
+        currency,
+        getInvoiceNumber,
+        format,
+        backdrop,
+        closeDialog,
+      ).finally(() => {
+        if (backdrop.isConnected) confirmButton.disabled = false
+      })
     })
     backdrop.addEventListener('click', (event) => {
       if (event.target === backdrop) closeDialog()
@@ -3128,6 +3145,84 @@ function getInvoiceExportRows(
   return rows
 }
 
+function openInvoiceExportPreview(
+  pageImages: Blob[],
+  outputFormat: 'image' | 'image-high' | 'excel',
+  sourceDialog: HTMLElement,
+): Promise<boolean> {
+  const backdrop = document.createElement('div')
+  backdrop.className = 'invoice-export-preview-backdrop'
+  backdrop.innerHTML = `
+    <section class="invoice-export-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="invoice-export-preview-title" aria-describedby="invoice-export-preview-description">
+      <header class="invoice-export-preview-header">
+        <div>
+          <h3 id="invoice-export-preview-title">معاينة الفاتورة</h3>
+          <p id="invoice-export-preview-description">${outputFormat === 'excel'
+            ? 'هذه معاينة لشكل الفاتورة؛ ملف Excel الناتج سيكون جدولًا قابلًا للتحرير.'
+            : 'راجع جميع صفحات الفاتورة قبل تنزيلها.'}</p>
+        </div>
+        <button type="button" class="invoice-export-preview-close" aria-label="إغلاق المعاينة">${svg('close')}</button>
+      </header>
+      <div class="invoice-export-preview-pages" aria-label="صفحات الفاتورة"></div>
+      <footer class="invoice-export-preview-actions">
+        <button type="button" class="secondary-button invoice-export-preview-back">العودة للتعديل</button>
+        <button type="button" class="primary-button invoice-export-preview-confirm">تأكيد التصدير</button>
+      </footer>
+    </section>
+  `
+  const sourceContent = sourceDialog.querySelector<HTMLElement>('.invoice-customer-export-dialog')
+  const pagesContainer = backdrop.querySelector<HTMLElement>('.invoice-export-preview-pages')!
+  const previewUrls: string[] = []
+  try {
+    pageImages.forEach((pageImage, index) => {
+      const image = document.createElement('img')
+      image.className = 'invoice-export-preview-page'
+      image.alt = pageImages.length > 1 ? `معاينة الصفحة ${index + 1} من ${pageImages.length}` : 'معاينة الفاتورة'
+      const url = URL.createObjectURL(pageImage)
+      image.src = url
+      pagesContainer.append(image)
+      previewUrls.push(url)
+    })
+  } catch (error) {
+    previewUrls.forEach((url) => URL.revokeObjectURL(url))
+    throw error
+  }
+  sourceContent?.setAttribute('aria-hidden', 'true')
+  sourceContent?.setAttribute('inert', '')
+  document.body.append(backdrop)
+
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (confirmed: boolean) => {
+      if (settled) return
+      settled = true
+      document.removeEventListener('keydown', handleKeydown)
+      window.removeEventListener('asaar:session-invalidated', handleSessionInvalidated)
+      backdrop.remove()
+      sourceContent?.removeAttribute('aria-hidden')
+      sourceContent?.removeAttribute('inert')
+      previewUrls.forEach((url) => URL.revokeObjectURL(url))
+      if (!confirmed && sourceDialog.isConnected) {
+        sourceDialog.querySelector<HTMLButtonElement>('.invoice-customer-export-confirm')?.focus()
+      }
+      resolve(confirmed)
+    }
+    const handleKeydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') finish(false)
+    }
+    const handleSessionInvalidated = () => finish(false)
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) finish(false)
+    })
+    backdrop.querySelector<HTMLButtonElement>('.invoice-export-preview-close')!.addEventListener('click', () => finish(false))
+    backdrop.querySelector<HTMLButtonElement>('.invoice-export-preview-back')!.addEventListener('click', () => finish(false))
+    backdrop.querySelector<HTMLButtonElement>('.invoice-export-preview-confirm')!.addEventListener('click', () => finish(true))
+    document.addEventListener('keydown', handleKeydown)
+    window.addEventListener('asaar:session-invalidated', handleSessionInvalidated, { once: true })
+    backdrop.querySelector<HTMLButtonElement>('.invoice-export-preview-back')!.focus()
+  })
+}
+
 async function exportInvoiceToExcel(
   button: HTMLButtonElement,
   invoiceType: 'wholesale' | 'retail',
@@ -3186,17 +3281,17 @@ async function exportInvoiceToExcel(
     worksheet.mergeCells(`A${customerOrganizerRow.number}:E${customerOrganizerRow.number}`)
     worksheet.getCell(`A${customerOrganizerRow.number}`).value = {
       richText: [
-        { text: 'الزبون: ', font: { name: 'Arial', size: 12, bold: false, color: { argb: 'FF203044' } } },
-        { text: customerName || '\u00a0'.repeat(30), font: { name: 'Arial', size: 12, bold: true, color: { argb: 'FFC62828' } } },
-        { text: ' المحترم  |  ', font: { name: 'Arial', size: 12, bold: false, color: { argb: 'FF203044' } } },
+        { text: 'الزبون: ', font: { name: 'Cairo', size: 12, bold: false, color: { argb: 'FF203044' } } },
+        { text: customerName || '\u00a0'.repeat(30), font: { name: 'Cairo', size: 12, bold: true, color: { argb: 'FFC62828' } } },
+        { text: ' المحترم  |  ', font: { name: 'Cairo', size: 12, bold: false, color: { argb: 'FF203044' } } },
         ...(customerPhone ? [
-          { text: 'هاتف الزبون: ', font: { name: 'Arial', size: 12, bold: false, color: { argb: 'FF203044' } } },
-          { text: customerPhone, font: { name: 'Arial', size: 12, bold: true, color: { argb: 'FF203044' } } },
-          { text: '  |  ', font: { name: 'Arial', size: 12, bold: false, color: { argb: 'FF203044' } } },
+          { text: 'هاتف الزبون: ', font: { name: 'Cairo', size: 12, bold: false, color: { argb: 'FF203044' } } },
+          { text: customerPhone, font: { name: 'Cairo', size: 12, bold: true, color: { argb: 'FF203044' } } },
+          { text: '  |  ', font: { name: 'Cairo', size: 12, bold: false, color: { argb: 'FF203044' } } },
         ] : []),
-        { text: 'منظم الفاتورة: ', font: { name: 'Arial', size: 12, bold: true, color: { argb: 'FFC62828' } } },
-        { text: organizerName || '\u00a0'.repeat(30), font: { name: 'Arial', size: 12, bold: true, color: { argb: 'FFC62828' } } },
-        { text: `  |  التاريخ: ${dateValue}  |  الوقت: ${timeValue}`, font: { name: 'Arial', size: 12, bold: false, color: { argb: 'FF203044' } } },
+        { text: 'منظم الفاتورة: ', font: { name: 'Cairo', size: 12, bold: true, color: { argb: 'FFC62828' } } },
+        { text: organizerName || '\u00a0'.repeat(30), font: { name: 'Cairo', size: 12, bold: true, color: { argb: 'FFC62828' } } },
+        { text: `  |  التاريخ: ${dateValue}  |  الوقت: ${timeValue}`, font: { name: 'Cairo', size: 12, bold: false, color: { argb: 'FF203044' } } },
       ],
     }
     worksheet.addRow([])
@@ -3241,7 +3336,7 @@ async function exportInvoiceToExcel(
       row.eachCell({ includeEmpty: true }, (cell) => {
         cell.alignment = { horizontal: isTitle || isCustomerOrganizer ? 'center' : isInvoiceNumber ? 'left' : 'right', vertical: 'middle' }
         if (!isCustomerOrganizer) {
-          cell.font = { name: 'Arial', size: isTitle ? 16 : isHeader || isTotal || isBeforeDiscount || isDiscount ? 12 : 11, bold: isTitle || isHeader || isTotal || isBeforeDiscount || isDiscount, color: { argb: isHeader ? 'FFFFFFFF' : isTitle ? 'FF007D79' : isDiscount ? 'FFC62828' : isInvoiceNumber ? 'FFC62828' : 'FF203044' } }
+          cell.font = { name: 'Cairo', size: isTitle ? 16 : isHeader || isTotal || isBeforeDiscount || isDiscount ? 12 : 11, bold: isTitle || isHeader || isTotal || isBeforeDiscount || isDiscount, color: { argb: isHeader ? 'FFFFFFFF' : isTitle ? 'FF007D79' : isDiscount ? 'FFC62828' : isInvoiceNumber ? 'FFC62828' : 'FF203044' } }
         }
         if (isTitle) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF5F7F9' } }
         if (isHeader) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF007D79' } }
@@ -3275,7 +3370,7 @@ async function exportInvoiceToExcel(
   }
 }
 
-async function exportInvoiceToImage(
+async function previewAndExportInvoice(
   button: HTMLButtonElement,
   invoiceType: InvoiceType,
   quantities: Map<string, number>,
@@ -3286,7 +3381,9 @@ async function exportInvoiceToImage(
   discount: InvoiceDiscount | null,
   currency: 'usd' | 'syp',
   getInvoiceNumber: () => Promise<string>,
-  imageScale: 1 | 2,
+  outputFormat: 'image' | 'image-high' | 'excel',
+  exportDialog: HTMLElement,
+  closeExportDialog: () => void,
 ) {
   if (!quantities.size) {
     showToast('اختر صنفًا واحدًا على الأقل.')
@@ -3298,6 +3395,7 @@ async function exportInvoiceToImage(
   }
   button.disabled = true
   try {
+    const imageScale = outputFormat === 'image-high' ? 2 : 1
     const rows = getInvoiceExportRows(invoiceType, quantities, priceOverrides, currency)
     if (!rows.length) {
       showToast('لا توجد أصناف صالحة للتصدير.')
@@ -3308,7 +3406,7 @@ async function exportInvoiceToImage(
     const finalTotal = invoiceTotal - discountAmount
     const printDiscount = Boolean(discount?.amount && discount.printOnInvoice)
     const invoiceNumber = await getInvoiceNumber()
-    const productsPerImage = 15
+    const productsPerImage = 20
     const pageCount = Math.ceil(rows.length / productsPerImage)
     const width = 1200
     const margin = 36
@@ -3330,10 +3428,16 @@ async function exportInvoiceToImage(
     ]
     const formatAmount = (value: number) => currency === 'syp' ? `${syp(value)} ل.س` : `${money(value)} $`
     const totalPieces = rows.reduce((total, row) => total + row.quantity, 0)
+    const [regularCairoFaces, boldCairoFaces] = await Promise.all([
+      document.fonts.load('400 22px Cairo', 'فاتورة 123'),
+      document.fonts.load('700 22px Cairo', 'فاتورة'),
+    ])
+    if (!regularCairoFaces.length || !boldCairoFaces.length) throw new Error('Bundled Cairo font could not be loaded')
+    const invoiceCanvasFont = 'Cairo, Arial, sans-serif'
     const measureCanvas = document.createElement('canvas')
     const measureContext = measureCanvas.getContext('2d')
     if (!measureContext) throw new Error('Canvas 2D context is unavailable')
-    measureContext.font = '22px Arial, sans-serif'
+    measureContext.font = `22px ${invoiceCanvasFont}`
     measureContext.direction = 'rtl'
     const allNameLines = rows.map(({ product }) => {
       const words = product.name.trim().split(/\s+/)
@@ -3353,6 +3457,7 @@ async function exportInvoiceToImage(
     })
     const fixedRowHeight = Math.max(66, ...allNameLines.map((lines) => lines.length * 28 + 20))
     const rowsHeight = productsPerImage * fixedRowHeight
+    const invoicePages: Blob[] = []
     for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
       const pageRows = rows.slice(pageIndex * productsPerImage, (pageIndex + 1) * productsPerImage)
       const pageNameLines = allNameLines.slice(pageIndex * productsPerImage, (pageIndex + 1) * productsPerImage)
@@ -3369,33 +3474,22 @@ async function exportInvoiceToImage(
       context.scale(imageScale, imageScale)
       context.fillStyle = '#ffffff'
       context.fillRect(0, 0, width, height)
+      context.strokeStyle = '#c6a253'
+      context.lineWidth = 2
+      context.strokeRect(20, 20, width - 40, height - 40)
       context.direction = 'rtl'
       context.textAlign = 'center'
       context.fillStyle = '#007d79'
-      context.font = 'bold 38px Arial, sans-serif'
+      context.font = `bold 38px ${invoiceCanvasFont}`
       context.fillText('المسالمة للدراجات النارية وقطع الغيار', width / 2, 66, 900)
-      context.beginPath()
-      context.arc(rightEdge - 30, 58, 28, 0, Math.PI * 2)
-      context.fillStyle = '#007d79'
-      context.fill()
-      context.strokeStyle = '#ffffff'
-      context.lineWidth = 4
-      context.stroke()
-      context.direction = 'ltr'
-      context.fillStyle = '#ffffff'
-      context.font = 'bold 21px Arial, sans-serif'
-      context.fillText(String(pageIndex + 1), rightEdge - 30, 59)
-      context.direction = 'rtl'
+      context.textAlign = 'right'
+      context.fillStyle = '#203044'
+      context.font = `bold 15px ${invoiceCanvasFont}`
+      context.fillText(`الصفحة ${pageIndex + 1} من ${pageCount}`, rightEdge - 14, 66, 190)
       context.textAlign = 'left'
       context.fillStyle = '#c62828'
-      context.font = '18px Arial, sans-serif'
+      context.font = `18px ${invoiceCanvasFont}`
       context.fillText(`رقم الفاتورة: ${invoiceNumber}`, margin, 66, 250)
-      if (isLastPage) {
-        context.textAlign = 'right'
-        context.fillStyle = '#203044'
-        context.font = 'bold 15px Arial, sans-serif'
-        context.fillText('الصفحة النهائية للفاتورة', rightEdge - 68, 65, 250)
-      }
       const invoiceInfoParts: { text: string; color: string; bold: boolean; reserveName?: boolean }[] = [
         { text: 'الزبون:', color: '#203044', bold: false },
         { text: customerName, color: '#c62828', bold: true, reserveName: true },
@@ -3416,7 +3510,7 @@ async function exportInvoiceToImage(
         ? context.measureText(part.text).width
         : part.reserveName ? context.measureText(blankName).width : 0
       const measureInfoWidth = (fontSize: number) => invoiceInfoParts.reduce((total, part) => {
-        context.font = `${part.bold ? 'bold ' : ''}${fontSize}px Arial, sans-serif`
+        context.font = `${part.bold ? 'bold ' : ''}${fontSize}px ${invoiceCanvasFont}`
         return total + getInfoPartWidth(part) + 4
       }, -4)
       const availableInfoWidth = rightEdge - margin
@@ -3424,7 +3518,7 @@ async function exportInvoiceToImage(
       context.textAlign = 'right'
       let infoTextRight = width / 2 + measureInfoWidth(infoFontSize) / 2
       invoiceInfoParts.forEach((part, index) => {
-        context.font = `${part.bold ? 'bold ' : ''}${infoFontSize}px Arial, sans-serif`
+        context.font = `${part.bold ? 'bold ' : ''}${infoFontSize}px ${invoiceCanvasFont}`
         context.fillStyle = part.color
         const partWidth = getInfoPartWidth(part)
         if (part.text) context.fillText(part.text, infoTextRight, 125)
@@ -3438,7 +3532,7 @@ async function exportInvoiceToImage(
       context.stroke()
       context.fillStyle = '#007d79'
       context.fillRect(margin, tableTop, rightEdge - margin, headerHeight)
-      context.font = 'bold 20px Arial, sans-serif'
+      context.font = `bold 20px ${invoiceCanvasFont}`
       context.fillStyle = '#ffffff'
       headers.forEach((header) => {
         context.textAlign = header.align
@@ -3459,7 +3553,7 @@ async function exportInvoiceToImage(
         context.stroke()
         if (row) {
           context.fillStyle = '#203044'
-          context.font = '20px Arial, sans-serif'
+          context.font = `20px ${invoiceCanvasFont}`
           context.textAlign = 'right'
           context.direction = currency === 'syp' ? 'rtl' : 'ltr'
           context.fillText(formatAmount(row.total), columnEdges[1] - 14, rowTop + rowHeight / 2, columnEdges[1] - columnEdges[0] - 20)
@@ -3495,7 +3589,7 @@ async function exportInvoiceToImage(
       context.lineTo(rightEdge, subtotalTop)
       context.stroke()
       context.fillStyle = '#007d79'
-      context.font = 'bold 22px Arial, sans-serif'
+      context.font = `bold 22px ${invoiceCanvasFont}`
       context.direction = 'rtl'
       context.textAlign = 'right'
       context.fillText('إجمالي هذه الصفحة', columnEdges[4] - 14, subtotalTop + subtotalHeight / 2)
@@ -3516,9 +3610,9 @@ async function exportInvoiceToImage(
           context.direction = 'rtl'
           context.textAlign = 'center'
           context.fillStyle = card.color
-          context.font = '18px Arial, sans-serif'
+          context.font = `18px ${invoiceCanvasFont}`
           context.fillText(card.label, x + cardWidth / 2, y + 26, cardWidth - 20)
-          context.font = 'bold 24px Arial, sans-serif'
+          context.font = `bold 24px ${invoiceCanvasFont}`
           const valueX = x + cardWidth / 2
           const valueY = y + 59
           const valueMaxWidth = cardWidth - 24
@@ -3582,10 +3676,31 @@ async function exportInvoiceToImage(
           else reject(new Error(`Failed to create invoice image page ${pageIndex + 1}`))
         }, 'image/png')
       })
-      const url = URL.createObjectURL(blob)
+      invoicePages.push(blob)
+    }
+    const confirmed = await openInvoiceExportPreview(invoicePages, outputFormat, exportDialog)
+    if (!confirmed) return
+    closeExportDialog()
+    if (outputFormat === 'excel') {
+      await exportInvoiceToExcel(
+        button,
+        invoiceType,
+        quantities,
+        priceOverrides,
+        customerName,
+        customerPhone,
+        organizerName,
+        discount,
+        currency,
+        getInvoiceNumber,
+      )
+      return
+    }
+    for (let pageIndex = 0; pageIndex < invoicePages.length; pageIndex += 1) {
+      const url = URL.createObjectURL(invoicePages[pageIndex])
       const link = document.createElement('a')
       link.href = url
-      const qualitySuffix = imageScale === 2 ? '-فائقة-الجودة' : ''
+      const qualitySuffix = outputFormat === 'image-high' ? '-فائقة-الجودة' : ''
       link.download = `فاتورة-${invoiceNumber}-${invoiceType === 'retail' ? 'مفرق' : 'جملة'}-${currency === 'syp' ? 'ليرة' : 'دولار'}-${dateValue.replaceAll('/', '-')}-${fileTimeValue}${qualitySuffix}-صفحة-${pageIndex + 1}-من-${pageCount}.png`
       document.body.append(link)
       link.click()
@@ -3595,10 +3710,10 @@ async function exportInvoiceToImage(
         await new Promise((resolve) => window.setTimeout(resolve, 250))
       }
     }
-    showToast(`تم تصدير ${pageCount} صورة للفاتورة بنجاح.`)
+    showToast(`تم تصدير ${invoicePages.length} صورة للفاتورة بنجاح.`)
   } catch (error) {
-    console.error('Failed to export invoice image:', error)
-    showToast('تعذر تصدير الفاتورة كصورة. حاول مجددًا.')
+    console.error('Failed to prepare invoice export:', error)
+    showToast('تعذر تجهيز الفاتورة للتصدير. حاول مجددًا.')
   } finally {
     button.disabled = false
   }
