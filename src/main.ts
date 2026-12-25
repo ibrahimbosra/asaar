@@ -4,7 +4,7 @@ import { Capacitor } from '@capacitor/core'
 import { Dialog } from '@capacitor/dialog'
 import { initializeApp } from 'firebase/app'
 import { browserLocalPersistence, createUserWithEmailAndPassword, getAuth, onAuthStateChanged, setPersistence, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth'
-import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, initializeFirestore, onSnapshot, persistentLocalCache, persistentSingleTabManager, query, runTransaction, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore'
+import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, initializeFirestore, onSnapshot, persistentLocalCache, persistentSingleTabManager, query, runTransaction, serverTimestamp, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore'
 import type { BackupSettings, RestoreMode, RestorePlan, ValidatedBackup } from './user-backup'
 import { isFirestoreReadOnly, offlineReadOnlyMessage, requireFirestoreWriteAccess, setFirestoreServerAvailable } from './offline-mode'
 
@@ -65,6 +65,17 @@ let unsubscribeProducts: () => void = () => undefined
 let unsubscribeCategories: () => void = () => undefined
 let productsSnapshotFromCache = true
 let categoriesSnapshotFromCache = true
+type OfflineInvoiceRecord = { number: string; issuedAt: string }
+type OfflineInvoiceState = { rangeStart: number; nextNumber: number; rangeEnd: number; pending: OfflineInvoiceRecord[] }
+const offlineInvoiceRangeSize = 1000
+const offlineInvoiceStateKey = (ownerId: string) => `asaar-offline-invoices-${ownerId}`
+const offlineInvoiceRangeRequiredMessage = 'لا توجد أرقام فواتير دون اتصال مجهزة على هذا الجهاز. اتصل بالإنترنت وانتظر تجهيز الأرقام ثم حاول مجددًا.'
+let pendingOfflineInvoiceCount = 0
+let offlineInvoiceStorageNotice = ''
+let offlineInvoiceRangeNotice = ''
+let offlineInvoiceSyncNotice = ''
+const offlineInvoiceReservations = new Map<string, Promise<void>>()
+const offlineInvoiceSyncs = new Map<string, Promise<void>>()
 let deferredInstall: BeforeInstallPromptEvent | null = null
 let quickNavTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -172,6 +183,7 @@ function resolveDataUserId(user: User): string {
 
 async function getNextInvoiceNumber(ownerId: string): Promise<string> {
   if (!ownerId) throw new Error('Invoice owner is unavailable')
+  if (isFirestoreReadOnly()) return allocateOfflineInvoiceNumber(ownerId)
   requireFirestoreWriteAccess()
   const ownerRef = doc(db, 'users', ownerId)
   const nextNumber = await runTransaction(db, async (transaction) => {
@@ -322,16 +334,185 @@ function saveCachedCategories(ownerId: string, value: Category[]) {
     console.error('Failed to save cached categories:', error)
   }
 }
+function emptyOfflineInvoiceState(): OfflineInvoiceState {
+  return { rangeStart: 0, nextNumber: 1, rangeEnd: 0, pending: [] }
+}
+function loadOfflineInvoiceState(ownerId: string): OfflineInvoiceState {
+  try {
+    const cached = localStorage.getItem(offlineInvoiceStateKey(ownerId))
+    if (!cached) return emptyOfflineInvoiceState()
+    const value: unknown = JSON.parse(cached)
+    if (!isRecord(value)
+      || value.version !== 1
+      || typeof value.rangeStart !== 'number'
+      || !Number.isSafeInteger(value.rangeStart)
+      || typeof value.nextNumber !== 'number'
+      || !Number.isSafeInteger(value.nextNumber)
+      || typeof value.rangeEnd !== 'number'
+      || !Number.isSafeInteger(value.rangeEnd)
+      || !Array.isArray(value.pending)) {
+      throw new Error('Offline invoice state is invalid.')
+    }
+    if (value.rangeStart === 0
+      ? value.rangeEnd !== 0 || value.nextNumber !== 1
+      : value.rangeStart < 1 || value.nextNumber < value.rangeStart || value.nextNumber > value.rangeEnd + 1 || value.rangeEnd < value.rangeStart) {
+      throw new Error('Offline invoice range is invalid.')
+    }
+    const pending: OfflineInvoiceRecord[] = []
+    const usedNumbers = new Set<string>()
+    for (const entry of value.pending) {
+      if (!isRecord(entry)
+        || typeof entry.number !== 'string'
+        || !/^OFF-\d{5,}$/.test(entry.number)
+        || typeof entry.issuedAt !== 'string'
+        || Number.isNaN(Date.parse(entry.issuedAt))
+        || usedNumbers.has(entry.number)) {
+        throw new Error('Pending offline invoice number is invalid.')
+      }
+      usedNumbers.add(entry.number)
+      pending.push({ number: entry.number, issuedAt: entry.issuedAt })
+    }
+    return { rangeStart: value.rangeStart, nextNumber: value.nextNumber, rangeEnd: value.rangeEnd, pending }
+  } catch (error) {
+    console.error('Failed to read offline invoice state:', error)
+    throw new Error('تعذر قراءة أرقام الفواتير المحفوظة دون اتصال.')
+  }
+}
+function saveOfflineInvoiceState(ownerId: string, value: OfflineInvoiceState) {
+  try {
+    localStorage.setItem(offlineInvoiceStateKey(ownerId), JSON.stringify({ version: 1, ...value }))
+  } catch (error) {
+    console.error('Failed to save offline invoice state:', error)
+    throw new Error('تعذر حفظ رقم الفاتورة محليًا؛ لم يتم تصديرها.')
+  }
+}
+function allocateOfflineInvoiceNumber(ownerId: string): string {
+  const state = loadOfflineInvoiceState(ownerId)
+  if (state.nextNumber > state.rangeEnd) throw new Error(offlineInvoiceRangeRequiredMessage)
+  const number = `OFF-${String(state.nextNumber).padStart(5, '0')}`
+  state.nextNumber += 1
+  state.pending.push({ number, issuedAt: new Date().toISOString() })
+  saveOfflineInvoiceState(ownerId, state)
+  if (dataUserId === ownerId) {
+    pendingOfflineInvoiceCount = state.pending.length
+    updateOfflineStatus()
+  }
+  return number
+}
+function reserveOfflineInvoiceRange(ownerId: string): Promise<void> {
+  if (!ownerId || isFirestoreReadOnly()) return Promise.resolve()
+  const existing = offlineInvoiceReservations.get(ownerId)
+  if (existing) return existing
+  let reservation!: Promise<void>
+  reservation = Promise.resolve().then(async () => {
+    const state = loadOfflineInvoiceState(ownerId)
+    if (state.nextNumber <= state.rangeEnd) return
+    const ownerRef = doc(db, 'users', ownerId)
+    const range = await runTransaction(db, async (transaction) => {
+      const snapshot = await transaction.get(ownerRef)
+      const currentEnd = snapshot.get('offlineInvoiceCounter') ?? 0
+      if (typeof currentEnd !== 'number' || !Number.isSafeInteger(currentEnd) || currentEnd < 0) {
+        throw new Error('Offline invoice counter is invalid.')
+      }
+      const rangeStart = currentEnd + 1
+      const rangeEnd = currentEnd + offlineInvoiceRangeSize
+      if (!Number.isSafeInteger(rangeEnd)) throw new Error('Offline invoice counter has reached its limit.')
+      transaction.set(ownerRef, { offlineInvoiceCounter: rangeEnd }, { merge: true })
+      return { rangeStart, rangeEnd }
+    })
+    const latestState = loadOfflineInvoiceState(ownerId)
+    if (latestState.nextNumber > latestState.rangeEnd) {
+      latestState.rangeStart = range.rangeStart
+      latestState.nextNumber = range.rangeStart
+      latestState.rangeEnd = range.rangeEnd
+      saveOfflineInvoiceState(ownerId, latestState)
+    }
+    if (dataUserId === ownerId) {
+      pendingOfflineInvoiceCount = latestState.pending.length
+      offlineInvoiceRangeNotice = ''
+      updateOfflineStatus()
+    }
+  }).catch((error: unknown) => {
+    console.error('Failed to reserve an offline invoice number range:', error)
+    if (dataUserId === ownerId) {
+      offlineInvoiceRangeNotice = 'تعذر تجهيز أرقام الفواتير دون اتصال. ستبقى الفواتير العادية متاحة عند الاتصال.'
+      updateOfflineStatus()
+    }
+  }).finally(() => {
+    if (offlineInvoiceReservations.get(ownerId) === reservation) offlineInvoiceReservations.delete(ownerId)
+  })
+  offlineInvoiceReservations.set(ownerId, reservation)
+  return reservation
+}
+function syncPendingOfflineInvoiceNumbers(ownerId: string): Promise<void> {
+  if (!ownerId || isFirestoreReadOnly()) return Promise.resolve()
+  const existing = offlineInvoiceSyncs.get(ownerId)
+  if (existing) return existing
+  let sync!: Promise<void>
+  sync = Promise.resolve().then(async () => {
+    while (!isFirestoreReadOnly()) {
+      const state = loadOfflineInvoiceState(ownerId)
+      pendingOfflineInvoiceCount = dataUserId === ownerId ? state.pending.length : pendingOfflineInvoiceCount
+      if (!state.pending.length) break
+      const records = state.pending.slice(0, 450)
+      const batch = writeBatch(db)
+      records.forEach((record) => {
+        batch.set(doc(db, 'users', ownerId, 'offlineInvoiceNumbers', record.number), {
+          number: record.number,
+          issuedAt: record.issuedAt,
+          syncedAt: serverTimestamp(),
+        })
+      })
+      await batch.commit()
+      const latestState = loadOfflineInvoiceState(ownerId)
+      const syncedNumbers = new Set(records.map((record) => record.number))
+      latestState.pending = latestState.pending.filter((record) => !syncedNumbers.has(record.number))
+      saveOfflineInvoiceState(ownerId, latestState)
+      if (dataUserId === ownerId) pendingOfflineInvoiceCount = latestState.pending.length
+    }
+    if (dataUserId === ownerId) {
+      offlineInvoiceSyncNotice = ''
+      updateOfflineStatus()
+    }
+  }).catch((error: unknown) => {
+    console.error('Failed to sync offline invoice numbers:', error)
+    if (dataUserId === ownerId) {
+      offlineInvoiceSyncNotice = 'تعذرت مزامنة أرقام الفواتير دون اتصال. بقيت محفوظة على هذا الجهاز وستُعاد المحاولة.'
+      updateOfflineStatus()
+    }
+  }).finally(() => {
+    if (offlineInvoiceSyncs.get(ownerId) === sync) offlineInvoiceSyncs.delete(ownerId)
+  })
+  offlineInvoiceSyncs.set(ownerId, sync)
+  return sync
+}
 function friendlyError(error: unknown) { if (error instanceof Error && error.message === offlineReadOnlyMessage) return offlineReadOnlyMessage; const code = typeof error === 'object' && error && 'code' in error ? String((error as { code: string }).code) : ''; return code.includes('network') || code.includes('unavailable') ? 'لا يوجد اتصال حاليًا. تحقق من الإنترنت وحاول مجددًا.' : 'تعذر حفظ التغيير. حاول مجددًا.' }
 function updateOfflineStatus() {
-  setFirestoreServerAvailable(navigator.onLine && !productsSnapshotFromCache && !categoriesSnapshotFromCache)
+  const serverAvailable = navigator.onLine && !productsSnapshotFromCache && !categoriesSnapshotFromCache
+  setFirestoreServerAvailable(serverAvailable)
+  if (serverAvailable && dataUserId) {
+    void reserveOfflineInvoiceRange(dataUserId)
+    void syncPendingOfflineInvoiceNumbers(dataUserId)
+  }
   const status = document.querySelector<HTMLElement>('#offline-status')
   if (!status) return
   const readOnly = isFirestoreReadOnly()
-  status.hidden = !readOnly
-  status.textContent = navigator.onLine
-    ? 'جارٍ الاتصال بالخادم. ستتوفر التعديلات بعد اكتمال المزامنة.'
-    : 'أنت دون اتصال. يمكنك عرض البيانات المحفوظة فقط؛ التعديل غير متاح.'
+  const invoiceMessages = [
+    offlineInvoiceStorageNotice,
+    offlineInvoiceRangeNotice,
+    offlineInvoiceSyncNotice,
+    pendingOfflineInvoiceCount && !offlineInvoiceSyncNotice
+      ? `هناك ${pendingOfflineInvoiceCount} من أرقام الفواتير دون اتصال بانتظار المزامنة.`
+      : '',
+  ].filter(Boolean)
+  const invoiceMessage = invoiceMessages.join(' ')
+  status.hidden = !readOnly && !invoiceMessage
+  const connectionMessage = readOnly
+    ? navigator.onLine
+      ? 'جارٍ الاتصال بالخادم. ستتوفر التعديلات بعد اكتمال المزامنة.'
+      : 'أنت دون اتصال. يمكنك عرض البيانات المحفوظة فقط؛ التعديل غير متاح.'
+    : ''
+  status.textContent = [connectionMessage, invoiceMessage].filter(Boolean).join(' ')
 }
 window.addEventListener('offline', () => {
   productsSnapshotFromCache = true
@@ -2700,7 +2881,10 @@ function renderInvoiceModal() {
       invoiceNumber = await getInvoiceNumber()
     } catch (error) {
       console.error('Failed to prepare invoice export:', error)
-      showToast('تعذر تجهيز رقم الفاتورة. حاول مجددًا.')
+      const errorMessage = error instanceof Error ? error.message : ''
+      showToast(errorMessage.startsWith('تعذر ') || errorMessage === offlineInvoiceRangeRequiredMessage
+        ? errorMessage
+        : 'تعذر تجهيز رقم الفاتورة. حاول مجددًا.')
       return
     } finally {
       exportDialogOpening = false
@@ -3638,9 +3822,20 @@ async function startAuth() {
     }
     productsSnapshotFromCache = true
     categoriesSnapshotFromCache = true
-    updateOfflineStatus()
     currentUser = user
     dataUserId = nextDataUserId
+    pendingOfflineInvoiceCount = 0
+    offlineInvoiceStorageNotice = ''
+    offlineInvoiceRangeNotice = ''
+    offlineInvoiceSyncNotice = ''
+    if (user) {
+      try {
+        pendingOfflineInvoiceCount = loadOfflineInvoiceState(nextDataUserId).pending.length
+      } catch {
+        offlineInvoiceStorageNotice = 'تعذر قراءة أرقام الفواتير المحفوظة دون اتصال.'
+      }
+    }
+    updateOfflineStatus()
     const sessionId = authSessionId
     unsubscribeProducts()
     unsubscribeCategories()

@@ -64,3 +64,9 @@ Google Play Protect warnings depend on Google Play's reputation and app-distribu
 ## Offline viewing
 
 The Android app stores previously loaded product and category data in Firestore's persistent cache and an app-local fallback cache associated with the signed-in account. Sign in and open the relevant data while online at least once before relying on offline viewing. The app shows a status banner and blocks cloud-data changes until it has reconnected and synchronized; local display preferences may still be changed on that device. A fresh installation, first sign-in, or data never loaded on this device still requires an internet connection. Product images hosted externally may not be available offline. Cached data is stored locally, is not a separate backup, and may be removed if the app's data is cleared; protect access to the device.
+
+### Offline invoice exports
+
+While connected, each device reserves a unique range of 1,000 offline invoice numbers using a Firestore transaction. When the app cannot confirm a server connection, it uses the reserved range and exports invoices as usual with numbers such as `OFF-00001`; this counter is separate from the regular online invoice counter. A device must connect and finish loading its account once to reserve its range. If its range runs out while offline, it must reconnect before exporting another invoice rather than risk a duplicate number.
+
+Issued offline numbers and their local issue times are queued on the device and synced to `users/{ownerId}/offlineInvoiceNumbers/{OFF-number}` after Firestore reconnects. Invoice contents and customer details are not synced, and the printed `OFF-...` number is never changed. Keep the app's local data intact until pending numbers have synced. Firestore security rules must permit the signed-in account to create these owner-scoped number records; if not, the app reports the sync problem and retains the queue for retry.
