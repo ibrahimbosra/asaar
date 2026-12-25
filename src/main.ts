@@ -1075,6 +1075,9 @@ function enableBackExitConfirmation() {
   }
   const showExitConfirmation = (onConfirm: () => void) => {
     const element = modal('<p class="eyebrow">تأكيد الخروج</p><h2>هل تريد الخروج من التطبيق؟</h2><p class="modal-copy">يمكنك العودة إلى التطبيق في أي وقت.</p><div class="modal-actions"><button class="secondary-button" id="cancel-app-exit" type="button">إلغاء</button><button class="danger-button" id="confirm-app-exit" type="button">خروج</button></div>')
+    element.querySelector<HTMLElement>('.modal')!.classList.add('exit-confirmation-modal')
+    element.querySelector<HTMLButtonElement>('#cancel-app-exit')!.textContent = 'البقاء'
+    element.querySelector<HTMLButtonElement>('#confirm-app-exit')!.textContent = 'تأكيد الخروج'
     element.querySelector<HTMLButtonElement>('#cancel-app-exit')!.addEventListener('click', () => element.remove())
     element.querySelector<HTMLButtonElement>('#confirm-app-exit')!.addEventListener('click', () => {
       element.remove()
@@ -1082,8 +1085,11 @@ function enableBackExitConfirmation() {
     })
   }
   if (Capacitor.getPlatform() === 'android') {
+    let exitConfirmationOpen = false
     void App.addListener('backButton', () => {
       if (closeTopmostOverlay()) return
+      if (exitConfirmationOpen) return
+      exitConfirmationOpen = true
       void Dialog.confirm({
         title: 'تأكيد الخروج',
         message: 'هل تريد الخروج من التطبيق؟',
@@ -1091,8 +1097,23 @@ function enableBackExitConfirmation() {
         cancelButtonTitle: 'البقاء',
       }).then(({ value }) => {
         if (value) return App.exitApp()
-      }).catch((error: unknown) => console.error('Failed to confirm Android app exit:', error))
+      }).catch((error: unknown) => {
+        console.error('Failed to confirm Android app exit:', error)
+      }).finally(() => {
+        exitConfirmationOpen = false
+      })
     }).catch((error: unknown) => console.error('Failed to register Android back-button handling:', error))
+    return
+  }
+  if (isStandalone()) {
+    const state: unknown = history.state
+    if (typeof state === 'object' && state !== null && 'asaarBackGuard' in state && state.asaarBackGuard === true) {
+      history.back()
+    }
+    window.addEventListener('beforeunload', (event) => {
+      event.preventDefault()
+      event.returnValue = ''
+    })
     return
   }
   const ensureBackGuard = () => {
@@ -1133,11 +1154,6 @@ function enableBackExitConfirmation() {
     if (!wasHidden) return
     wasHidden = false
     restoreBackGuard()
-  })
-  window.addEventListener('beforeunload', (event) => {
-    if (!isStandalone() || allowBackNavigation) return
-    event.preventDefault()
-    event.returnValue = ''
   })
 }
 function notifyAutoBackupDue(authUid: string) {

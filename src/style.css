@@ -517,6 +517,7 @@ body.dark-mode .app-toast { border-color: #2b3b49; border-right-color: #ff8a75; 
 .image-viewer-close:focus-visible { outline: 3px solid #7de0d3; outline-offset: 3px; }
 .image-viewer-error { margin: 0; color: #fff; font-size: 14px; }
 .modal { position: relative; box-sizing: border-box; width: min(calc(100vw - 24px), 520px); max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); margin: auto; overflow: auto; border-radius: 20px 20px 0 0; background: #fff; padding: 28px 22px 24px; box-shadow: 0 -8px 30px #20304422; animation: sheet .25s ease both; }
+.modal.exit-confirmation-modal { width: min(calc(100vw - 24px), 420px); height: auto; max-width: 420px; max-height: calc(100dvh - 24px); border-radius: 18px; padding: 24px 20px; }
 .modal h2 { margin: 3px 0 22px; color: var(--ink); font-size: 22px; overflow-wrap: anywhere; }
 .modal-backdrop:has(.settings-tabs) { align-items: center; padding: 12px; }
 .modal:has(.settings-tabs) { width: min(100%, 720px); max-width: 720px; height: calc(100dvh - 24px); max-height: calc(100dvh - 24px); border-radius: 20px; }
@@ -1233,6 +1234,7 @@ body:has(.invoice-history-product-picker-backdrop) .image-viewer-backdrop { z-in
     border-radius: 16px;
   }
   .modal { padding: 22px 16px 16px; }
+  .modal.exit-confirmation-modal { width: min(100%, 420px); height: auto; max-width: 420px; max-height: 100%; margin: auto; border-radius: 16px; padding: 22px 18px 18px; }
   .modal:has(.settings-tabs) { padding: 22px 14px 14px; }
   .modal:has(.invoice-modal) { padding: 18px 10px 10px; }
   .modal:has(.bulk-product-form) { padding: 18px 12px 10px; }
