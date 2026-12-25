@@ -273,6 +273,55 @@ function saveCachedSettings(uid: string, value: Settings) { localStorage.setItem
 function stableNumber(id: string) { let hash = 0; for (const character of id) hash = (hash * 31 + character.charCodeAt(0)) >>> 0; return (hash % 900000) + 100000 }
 function parseProduct(id: string, data: Record<string, unknown>): Product | null { const name = typeof data.name === 'string' ? data.name.trim() : ''; const price = typeof data.price === 'number' && Number.isFinite(data.price) && data.price > 0 ? data.price : Number.NaN; if (!name) return null; const storedNumber = typeof data.number === 'number' && Number.isInteger(data.number) && data.number > 0; const categoryId = typeof data.categoryId === 'string' && data.categoryId.trim() ? data.categoryId : null; const imageUrl = normalizeProductImageUrl(data.imageUrl); return { id, name, price, number: storedNumber ? data.number as number : stableNumber(id), storedNumber, categoryId, isFavorite: data.isFavorite === true, ...(imageUrl ? { imageUrl } : {}) } }
 function parseCategory(id: string, data: Record<string, unknown>): Category | null { const name = typeof data.name === 'string' ? data.name.trim() : ''; return name ? { id, name } : null }
+function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value) }
+function loadCachedProducts(ownerId: string): Product[] | null {
+  try {
+    const cached = localStorage.getItem(`asaar-products-${ownerId}`)
+    if (!cached) return null
+    const value: unknown = JSON.parse(cached)
+    if (!Array.isArray(value)) throw new Error('Cached products are not an array.')
+    return value.map((entry) => {
+      if (!isRecord(entry) || typeof entry.id !== 'string') throw new Error('Cached product is invalid.')
+      const product = parseProduct(entry.id, entry)
+      if (!product) throw new Error('Cached product is invalid.')
+      return product
+    }).sort(arabicSort)
+  } catch (error) {
+    console.error('Failed to read cached products:', error)
+    return null
+  }
+}
+function saveCachedProducts(ownerId: string, value: Product[]) {
+  try {
+    localStorage.setItem(`asaar-products-${ownerId}`, JSON.stringify(value))
+  } catch (error) {
+    console.error('Failed to save cached products:', error)
+  }
+}
+function loadCachedCategories(ownerId: string): Category[] | null {
+  try {
+    const cached = localStorage.getItem(`asaar-categories-${ownerId}`)
+    if (!cached) return null
+    const value: unknown = JSON.parse(cached)
+    if (!Array.isArray(value)) throw new Error('Cached categories are not an array.')
+    return value.map((entry) => {
+      if (!isRecord(entry) || typeof entry.id !== 'string') throw new Error('Cached category is invalid.')
+      const category = parseCategory(entry.id, entry)
+      if (!category) throw new Error('Cached category is invalid.')
+      return category
+    }).sort((a, b) => a.name.localeCompare(b.name, 'ar'))
+  } catch (error) {
+    console.error('Failed to read cached categories:', error)
+    return null
+  }
+}
+function saveCachedCategories(ownerId: string, value: Category[]) {
+  try {
+    localStorage.setItem(`asaar-categories-${ownerId}`, JSON.stringify(value))
+  } catch (error) {
+    console.error('Failed to save cached categories:', error)
+  }
+}
 function friendlyError(error: unknown) { if (error instanceof Error && error.message === offlineReadOnlyMessage) return offlineReadOnlyMessage; const code = typeof error === 'object' && error && 'code' in error ? String((error as { code: string }).code) : ''; return code.includes('network') || code.includes('unavailable') ? 'لا يوجد اتصال حاليًا. تحقق من الإنترنت وحاول مجددًا.' : 'تعذر حفظ التغيير. حاول مجددًا.' }
 function updateOfflineStatus() {
   setFirestoreServerAvailable(navigator.onLine && !productsSnapshotFromCache && !categoriesSnapshotFromCache)
@@ -3597,8 +3646,8 @@ async function startAuth() {
     unsubscribeCategories()
     unsubscribeProducts = () => undefined
     unsubscribeCategories = () => undefined
-    products = []
-    categories = []
+    products = user ? loadCachedProducts(nextDataUserId) ?? [] : []
+    categories = user ? loadCachedCategories(nextDataUserId) ?? [] : []
     selectedCategoryId = 'all'
     favoritesFilterActive = false
     if (!user) {
@@ -3617,23 +3666,48 @@ async function startAuth() {
     unsubscribeProducts = onSnapshot(productsQuery, { includeMetadataChanges: true }, (snapshot) => {
       productsSnapshotFromCache = snapshot.metadata.fromCache
       updateOfflineStatus()
-      products = snapshot.docs.map((item) => parseProduct(item.id, item.data())).filter((item): item is Product => item !== null).sort(arabicSort)
+      const loadedProducts = snapshot.docs.map((item) => parseProduct(item.id, item.data())).filter((item): item is Product => item !== null).sort(arabicSort)
+      if (snapshot.metadata.fromCache && loadedProducts.length === 0) {
+        products = loadCachedProducts(nextDataUserId) ?? loadedProducts
+      } else {
+        products = loadedProducts
+        saveCachedProducts(nextDataUserId, products)
+      }
       updateProductList()
     }, (error) => {
       productsSnapshotFromCache = true
       updateOfflineStatus()
-      renderProductsError(error)
+      const cachedProducts = loadCachedProducts(nextDataUserId)
+      if (cachedProducts) {
+        products = cachedProducts
+        updateProductList()
+      } else {
+        renderProductsError(error)
+      }
     })
     const categoriesQuery = query(collection(db, 'users', nextDataUserId, 'categories'))
     unsubscribeCategories = onSnapshot(categoriesQuery, { includeMetadataChanges: true }, (snapshot) => {
       categoriesSnapshotFromCache = snapshot.metadata.fromCache
       updateOfflineStatus()
-      categories = snapshot.docs.map((item) => parseCategory(item.id, item.data())).filter((item): item is Category => item !== null).sort((a, b) => a.name.localeCompare(b.name, 'ar'))
+      const loadedCategories = snapshot.docs.map((item) => parseCategory(item.id, item.data())).filter((item): item is Category => item !== null).sort((a, b) => a.name.localeCompare(b.name, 'ar'))
+      if (snapshot.metadata.fromCache && loadedCategories.length === 0) {
+        categories = loadCachedCategories(nextDataUserId) ?? loadedCategories
+      } else {
+        categories = loadedCategories
+        saveCachedCategories(nextDataUserId, categories)
+      }
       updateCategoryBar()
       updateProductList()
     }, (error) => {
       categoriesSnapshotFromCache = true
       updateOfflineStatus()
+      const cachedCategories = loadCachedCategories(nextDataUserId)
+      if (cachedCategories) {
+        categories = cachedCategories
+        updateCategoryBar()
+        updateProductList()
+        return
+      }
       console.error('Failed to load categories:', error)
     })
   })
