@@ -46,8 +46,6 @@ const maxProductImageSize = 10 * 1024 * 1024
 const maxCompressedProductImageSize = 100 * 1024
 const maxProductImageDimension = 1000
 const allowedProductImageTypes = new Set(['image/jpeg', 'image/png', 'image/webp'])
-const sharedDataUserId = '8zgVSfgflNStj4rlBblTUKE7zi42'
-const sharedDataEmails = new Set(['mothanamsa@gmail.com', 'msalma@gmail.com'])
 let currentUser: User | null = null
 let dataUserId = ''
 let authSessionId = 0
@@ -175,11 +173,6 @@ function isAutoBackupDue(preference: AutoBackupPreference, now = Date.now()) {
   if (!preference.enabled) return false
   const next = nextAutoBackupAt(preference)
   return !next || now >= next.getTime()
-}
-
-function resolveDataUserId(user: User): string {
-  const email = user.email?.trim().toLowerCase() ?? ''
-  return sharedDataEmails.has(email) ? sharedDataUserId : user.uid
 }
 
 async function getNextInvoiceNumber(ownerId: string): Promise<string> {
@@ -2353,7 +2346,6 @@ function renderBackupSettings(content: HTMLElement) {
         <p>الحساب المستهدف: <bdi dir="ltr">${escapeHtml(user.email || user.uid)}</bdi></p>
         ${plan.remappedIds ? `<p>تعارضت بعض المعرّفات؛ سيُعاد تعيين ${plan.remappedIds} معرّفًا مع تحديث روابط الفئات.</p>` : ''}
         ${!isReplace && (plan.skippedProducts || plan.skippedCategories) ? `<p>سيتم تجاوز ${plan.skippedProducts} منتجات و${plan.skippedCategories} فئات مطابقة بالمعرّف والمحتوى.</p>` : ''}
-        ${ownerId === sharedDataUserId ? '<p class="backup-warning">تنبيه: هذا الحساب يستخدم مساحة بيانات مشتركة بحسب إعداد التطبيق الحالي.</p>' : ''}
         ${isReplace && hasExistingData ? '<p class="backup-warning">تحذير: سيجري استبدال بيانات التطبيق الحالية غير الموجودة في النسخة.</p>' : ''}
         ${isReplace ? '<p class="backup-warning">ستُستبدل تفضيلات الحساب والجهاز بالإعدادات الموجودة في النسخة.</p>' : ''}
         <label class="backup-confirm"><input id="confirm-restore" type="checkbox"><span>أوافق على تنفيذ ${isReplace ? 'الاستعادة الكاملة' : 'دمج البيانات'} في مساحة الحساب الحالي.</span></label>
@@ -3845,7 +3837,7 @@ async function startAuth() {
     /* Firebase will still report the current auth state. */
   }
   onAuthStateChanged(auth, async (user) => {
-    const nextDataUserId = user ? resolveDataUserId(user) : ''
+    const nextDataUserId = user?.uid ?? ''
     if (currentUser?.uid !== user?.uid || dataUserId !== nextDataUserId) {
       authSessionId += 1
       closeSessionInterfaces()
