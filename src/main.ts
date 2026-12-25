@@ -4,9 +4,10 @@ import { Capacitor } from '@capacitor/core'
 import { Dialog } from '@capacitor/dialog'
 import { initializeApp } from 'firebase/app'
 import { browserLocalPersistence, createUserWithEmailAndPassword, getAuth, onAuthStateChanged, setPersistence, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth'
-import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, initializeFirestore, onSnapshot, persistentLocalCache, persistentSingleTabManager, query, runTransaction, serverTimestamp, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore'
+import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, initializeFirestore, limit, onSnapshot, orderBy, persistentLocalCache, persistentSingleTabManager, query, runTransaction, serverTimestamp, setDoc, startAfter, updateDoc, where, writeBatch, type QueryDocumentSnapshot } from 'firebase/firestore'
 import type { BackupSettings, RestoreMode, RestorePlan, ValidatedBackup } from './user-backup'
 import { isFirestoreReadOnly, offlineReadOnlyMessage, requireFirestoreWriteAccess, setFirestoreServerAvailable } from './offline-mode'
+import { getInvoiceHistoryChangePage, getInvoiceHistoryDetail, getInvoiceHistoryPage, getInvoiceHistoryRevisionPage, getPendingInvoiceHistory, getPendingInvoiceHistoryRevisions, saveInvoiceHistory, saveInvoiceHistoryChanges, saveInvoiceHistoryEdit, saveInvoiceHistoryRevision, saveInvoiceHistorySummary, updateInvoiceHistoryRevisionSyncStatus, updateInvoiceHistorySyncStatus, type InvoiceHistoryChange, type InvoiceHistoryCursor, type InvoiceHistoryDetail, type InvoiceHistorySummary } from './invoice-history'
 
 const firebaseConfig = { apiKey: 'AIzaSyAnaTxPXhxMI3A-U4IucbEDfQ8hOTbix_w', authDomain: 'msalma-1d983.firebaseapp.com', projectId: 'msalma-1d983', storageBucket: 'msalma-1d983.firebasestorage.app', messagingSenderId: '1029462661783', appId: '1:1029462661783:web:61a7c2fd8336326fab27d2' }
 const app = initializeApp(firebaseConfig)
@@ -80,6 +81,7 @@ let quickNavTimer: ReturnType<typeof setTimeout> | undefined
 
 const icon = (name: string) => ({ plus: '<path d="M12 5v14M5 12h14"/>', settings: '<path d="M12 3.5a2 2 0 0 1 2 2v.2a6.8 6.8 0 0 1 1.8 1l.2-.1a2 2 0 1 1 2 3.5l-.2.1a6.8 6.8 0 0 1 0 2.1l.2.1a2 2 0 1 1-2 3.5l-.2-.1a6.8 6.8 0 0 1-1.8 1v.2a2 2 0 1 1-4 0v-.2a6.8 6.8 0 0 1-1.8-1l-.2.1a2 2 0 1 1-2-3.5l.2-.1a6.8 6.8 0 0 1 0-2.1l-.2-.1a2 2 0 1 1 2-3.5l.2.1a6.8 6.8 0 0 1 1.8-1v-.2a2 2 0 0 1 2-2Z"/><circle cx="12" cy="12" r="2.5"/>', edit: '<path d="M4 20l4.5-1 9.4-9.4a2.1 2.1 0 0 0-3-3L5.5 16l-1.5 4Z"/><path d="m13.5 6.5 4 4"/>', trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>', search: '<circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4 4"/>', download: '<path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/>', arrowUp: '<path d="M12 19V5m0 0-5 5m5-5 5 5"/>', arrowDown: '<path d="M12 5v14m0 0-5-5m5 5 5-5"/>', close: '<path d="m6 6 12 12M18 6 6 18"/>' }[name] || '')
 const svg = (name: string) => `<svg viewBox="0 0 24 24" aria-hidden="true">${icon(name)}</svg>`
+const historySvg = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>'
 const money = (value: number) => Number.isFinite(value) ? new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(value) : '—'
 const syp = (value: number) => Number.isFinite(value) ? new Intl.NumberFormat('en-US', { maximumFractionDigits: 0, useGrouping: true }).format(Math.round(value)) : '—'
 type NamedEntity = { id: string; name: string }
@@ -280,6 +282,195 @@ function stableNumber(id: string) { let hash = 0; for (const character of id) ha
 function parseProduct(id: string, data: Record<string, unknown>): Product | null { const name = typeof data.name === 'string' ? data.name.trim() : ''; const price = typeof data.price === 'number' && Number.isFinite(data.price) && data.price > 0 ? data.price : Number.NaN; if (!name) return null; const storedNumber = typeof data.number === 'number' && Number.isInteger(data.number) && data.number > 0; const categoryId = typeof data.categoryId === 'string' && data.categoryId.trim() ? data.categoryId : null; const imageUrl = normalizeProductImageUrl(data.imageUrl); return { id, name, price, number: storedNumber ? data.number as number : stableNumber(id), storedNumber, categoryId, isFavorite: data.isFavorite === true, ...(imageUrl ? { imageUrl } : {}) } }
 function parseCategory(id: string, data: Record<string, unknown>): Category | null { const name = typeof data.name === 'string' ? data.name.trim() : ''; return name ? { id, name } : null }
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value) }
+function parseInvoiceHistorySummary(id: string, value: unknown): InvoiceHistorySummary | null {
+  if (!isRecord(value)
+    || typeof value.number !== 'string'
+    || (value.invoiceType !== 'wholesale' && value.invoiceType !== 'retail')
+    || (value.currency !== 'usd' && value.currency !== 'syp')
+    || typeof value.createdAt !== 'string'
+    || !Number.isFinite(Date.parse(value.createdAt))
+    || typeof value.customerName !== 'string'
+    || typeof value.invoiceTotal !== 'number'
+    || !Number.isFinite(value.invoiceTotal)
+    || typeof value.finalTotal !== 'number'
+    || !Number.isFinite(value.finalTotal)
+    || typeof value.itemCount !== 'number'
+    || !Number.isSafeInteger(value.itemCount)
+    || typeof value.totalPieces !== 'number'
+    || !Number.isSafeInteger(value.totalPieces)
+    || (value.revision !== undefined && (typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision) || value.revision < 1))) return null
+  return {
+    id,
+    number: value.number,
+    invoiceType: value.invoiceType,
+    currency: value.currency,
+    createdAt: value.createdAt,
+    customerName: value.customerName,
+    invoiceTotal: value.invoiceTotal,
+    finalTotal: value.finalTotal,
+    itemCount: value.itemCount,
+    totalPieces: value.totalPieces,
+    revision: typeof value.revision === 'number' ? value.revision : 1,
+    syncStatus: value.syncStatus === 'pending' ? 'pending' : 'synced',
+  }
+}
+function invoiceHistorySummary(detail: InvoiceHistoryDetail): InvoiceHistorySummary {
+  const { id, number, invoiceType, currency, createdAt, customerName, invoiceTotal, finalTotal, itemCount, totalPieces, revision, syncStatus } = detail
+  return { id, number, invoiceType, currency, createdAt, customerName, invoiceTotal, finalTotal, itemCount, totalPieces, revision, syncStatus }
+}
+function parseInvoiceHistoryDetail(id: string, value: unknown): InvoiceHistoryDetail | null {
+  const summary = parseInvoiceHistorySummary(id, value)
+  if (!summary || !isRecord(value)
+    || typeof value.customerPhone !== 'string'
+    || typeof value.organizerName !== 'string'
+    || !Array.isArray(value.items)
+    || (value.outputFormat !== 'image' && value.outputFormat !== 'image-high' && value.outputFormat !== 'excel')
+    || (value.changeLogStartRevision !== undefined
+      && (typeof value.changeLogStartRevision !== 'number'
+        || !Number.isSafeInteger(value.changeLogStartRevision)
+        || value.changeLogStartRevision < 0))) return null
+  const items: InvoiceHistoryDetail['items'] = []
+  for (const item of value.items) {
+    if (!isRecord(item)
+      || typeof item.productId !== 'string'
+      || typeof item.name !== 'string'
+      || typeof item.quantity !== 'number'
+      || !Number.isSafeInteger(item.quantity)
+      || item.quantity < 1
+      || typeof item.price !== 'number'
+      || !Number.isFinite(item.price)
+      || item.price < 0) return null
+    items.push({ productId: item.productId, name: item.name, quantity: item.quantity, price: item.price })
+  }
+  let discount: InvoiceHistoryDetail['discount'] = null
+  if (value.discount !== null) {
+    if (!isRecord(value.discount)
+      || (value.discount.mode !== 'percentage' && value.discount.mode !== 'amount')
+      || typeof value.discount.value !== 'number'
+      || !Number.isFinite(value.discount.value)
+      || typeof value.discount.amount !== 'number'
+      || !Number.isFinite(value.discount.amount)
+      || typeof value.discount.printOnInvoice !== 'boolean') return null
+    discount = {
+      mode: value.discount.mode,
+      value: value.discount.value,
+      amount: value.discount.amount,
+      printOnInvoice: value.discount.printOnInvoice,
+    }
+  }
+  return {
+    ...summary,
+    customerPhone: value.customerPhone,
+    organizerName: value.organizerName,
+    discount,
+    items,
+    outputFormat: value.outputFormat,
+    changeLogStartRevision: typeof value.changeLogStartRevision === 'number' ? value.changeLogStartRevision : 0,
+  }
+}
+function parseInvoiceHistoryChange(sequence: string, value: unknown): InvoiceHistoryChange | null {
+  if (!isRecord(value)
+    || value.sequence !== sequence
+    || typeof value.revision !== 'number'
+    || !Number.isSafeInteger(value.revision)
+    || value.revision < 2
+    || typeof value.operationIndex !== 'number'
+    || !Number.isSafeInteger(value.operationIndex)
+    || value.operationIndex < 0
+    || typeof value.description !== 'string'
+    || !value.description.trim()) return null
+  return {
+    sequence,
+    revision: value.revision,
+    operationIndex: value.operationIndex,
+    description: value.description,
+  }
+}
+const invoiceSummariesPath = (ownerId: string) => collection(db, 'users', ownerId, 'invoiceSummaries')
+const invoicesPath = (ownerId: string) => collection(db, 'users', ownerId, 'invoices')
+async function syncPendingInvoiceHistory(ownerId: string) {
+  if (!ownerId || isFirestoreReadOnly()) return
+  try {
+    const pending = await getPendingInvoiceHistory(ownerId)
+    const pendingRevisions = await getPendingInvoiceHistoryRevisions(ownerId)
+    for (const detail of pending) {
+      if (isFirestoreReadOnly()) return
+      const syncedDetail = { ...detail, syncStatus: 'synced' as const }
+      const revisions = pendingRevisions.filter((revision) => revision.id === detail.id)
+      const batch = writeBatch(db)
+      batch.set(doc(db, 'users', ownerId, 'invoiceSummaries', detail.id), invoiceHistorySummary(syncedDetail))
+      batch.set(doc(db, 'users', ownerId, 'invoices', detail.id), syncedDetail)
+      revisions.slice(0, 450).forEach((revision) => {
+        batch.set(doc(db, 'users', ownerId, 'invoices', detail.id, 'revisions', String(revision.revision)), {
+          ...revision,
+          syncStatus: 'synced',
+        })
+      })
+      await batch.commit()
+      for (let index = 450; index < revisions.length; index += 450) {
+        const revisionBatch = writeBatch(db)
+        revisions.slice(index, index + 450).forEach((revision) => {
+          revisionBatch.set(doc(db, 'users', ownerId, 'invoices', detail.id, 'revisions', String(revision.revision)), {
+            ...revision,
+            syncStatus: 'synced',
+          })
+        })
+        await revisionBatch.commit()
+      }
+      await updateInvoiceHistorySyncStatus(ownerId, detail.id, 'synced')
+      await Promise.all(revisions.map((revision) => updateInvoiceHistoryRevisionSyncStatus(ownerId, revision, 'synced')))
+    }
+  } catch (error) {
+    console.error('Failed to sync pending invoice history:', error)
+  }
+}
+async function saveInvoiceHistoryRecord(ownerId: string, detail: InvoiceHistoryDetail): Promise<boolean> {
+  await saveInvoiceHistory(ownerId, invoiceHistorySummary(detail), detail)
+  if (isFirestoreReadOnly()) return false
+  try {
+    requireFirestoreWriteAccess()
+    const syncedDetail = { ...detail, syncStatus: 'synced' as const }
+    const batch = writeBatch(db)
+    batch.set(doc(db, 'users', ownerId, 'invoiceSummaries', detail.id), invoiceHistorySummary(syncedDetail))
+    batch.set(doc(db, 'users', ownerId, 'invoices', detail.id), syncedDetail)
+    await batch.commit()
+    await updateInvoiceHistorySyncStatus(ownerId, detail.id, 'synced')
+    return true
+  } catch (error) {
+    console.error('Failed to sync invoice history:', error)
+    return false
+  }
+}
+async function saveInvoiceHistoryEditRecord(
+  ownerId: string,
+  previous: InvoiceHistoryDetail,
+  updated: InvoiceHistoryDetail,
+  changes: InvoiceHistoryChange[],
+): Promise<boolean> {
+  if (changes.length > 498) throw new Error('عدد التغييرات كبير جدًا لحفظه دفعة واحدة. قلّل التغييرات ثم حاول مجددًا.')
+  requireFirestoreWriteAccess()
+  const currentRef = doc(db, 'users', ownerId, 'invoices', updated.id)
+  const syncedUpdated = { ...updated, syncStatus: 'synced' as const }
+  await runTransaction(db, async (transaction) => {
+    const snapshot = await transaction.get(currentRef)
+    const current = snapshot.exists() ? parseInvoiceHistoryDetail(snapshot.id, snapshot.data()) : null
+    if (!current || current.revision !== previous.revision) {
+      throw new Error('تم تعديل هذه الفاتورة على جهاز آخر. أغلقها وافتحها مجددًا قبل التعديل.')
+    }
+    transaction.set(doc(db, 'users', ownerId, 'invoiceSummaries', updated.id), invoiceHistorySummary(syncedUpdated))
+    transaction.set(currentRef, syncedUpdated)
+    changes.forEach((change) => {
+      transaction.set(doc(db, 'users', ownerId, 'invoices', updated.id, 'changes', change.sequence), change)
+    })
+  })
+  try {
+    await saveInvoiceHistoryEdit(ownerId, invoiceHistorySummary(syncedUpdated), syncedUpdated, changes)
+    return true
+  } catch (error) {
+    console.error('Invoice edit is saved remotely, but its local cache could not be updated:', error)
+    return false
+  }
+}
 function loadCachedProducts(ownerId: string): Product[] | null {
   try {
     const cached = localStorage.getItem(`asaar-products-${ownerId}`)
@@ -511,6 +702,7 @@ function updateOfflineStatus() {
   if (serverAvailable && dataUserId) {
     void reserveOfflineInvoiceRange(dataUserId)
     void syncPendingOfflineInvoiceNumbers(dataUserId)
+    void syncPendingInvoiceHistory(dataUserId)
   }
   const status = document.querySelector<HTMLElement>('#offline-status')
   if (!status) return
@@ -823,7 +1015,7 @@ function cancelSessionImageUploads() {
 function closeSessionInterfaces() {
   cancelSessionImageUploads()
   window.dispatchEvent(new Event('asaar:session-invalidated'))
-  document.querySelectorAll<HTMLElement>('.modal-backdrop, .invoice-price-editor-backdrop, .invoice-customer-export-backdrop, .invoice-export-preview-backdrop, .image-viewer-backdrop, .privacy-policy-dialog, #app-toast').forEach((element) => element.remove())
+  document.querySelectorAll<HTMLElement>('.modal-backdrop, .invoice-price-editor-backdrop, .invoice-customer-export-backdrop, .invoice-export-preview-backdrop, .invoice-history-detail-backdrop, .invoice-history-editor-backdrop, .invoice-history-change-log-backdrop, .image-viewer-backdrop, .privacy-policy-dialog, #app-toast').forEach((element) => element.remove())
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = undefined
 }
@@ -873,10 +1065,10 @@ function enableBackExitConfirmation() {
       policyDialog.close()
       return true
     }
-    const overlays = document.querySelectorAll<HTMLElement>('.modal-backdrop, .invoice-price-editor-backdrop, .invoice-customer-export-backdrop, .invoice-export-preview-backdrop, .image-viewer-backdrop')
+    const overlays = document.querySelectorAll<HTMLElement>('.modal-backdrop, .invoice-price-editor-backdrop, .invoice-customer-export-backdrop, .invoice-export-preview-backdrop, .image-viewer-backdrop, .invoice-history-browser-backdrop, .invoice-history-detail-backdrop, .invoice-history-editor-backdrop, .invoice-history-change-log-backdrop, .invoice-history-product-picker-backdrop')
     const overlay = overlays[overlays.length - 1]
     if (!overlay) return false
-    const closeButton = overlay.querySelector<HTMLButtonElement>('.modal-close, .invoice-price-editor-close, .invoice-price-editor-cancel, .invoice-customer-export-close, .invoice-customer-export-cancel, .invoice-export-preview-close, .invoice-export-preview-back, .image-viewer-close, #cancel-delete, #cancel-category-delete, #cancel-app-exit')
+    const closeButton = overlay.querySelector<HTMLButtonElement>('.modal-close, .invoice-price-editor-close, .invoice-price-editor-cancel, .invoice-customer-export-close, .invoice-customer-export-cancel, .invoice-export-preview-close, .invoice-export-preview-back, .image-viewer-close, .invoice-history-browser-close, .invoice-history-detail-close, .invoice-history-editor-close, .invoice-history-change-log-close, .invoice-history-product-picker-close, #cancel-delete, #cancel-category-delete, #cancel-app-exit')
     if (closeButton) closeButton.click()
     else overlay.click()
     return true
@@ -903,7 +1095,12 @@ function enableBackExitConfirmation() {
     }).catch((error: unknown) => console.error('Failed to register Android back-button handling:', error))
     return
   }
-  history.pushState({ asaarBackGuard: true }, '', window.location.href)
+  const ensureBackGuard = () => {
+    const state: unknown = history.state
+    if (typeof state === 'object' && state !== null && 'asaarBackGuard' in state && state.asaarBackGuard === true) return
+    history.pushState({ asaarBackGuard: true }, '', window.location.href)
+  }
+  ensureBackGuard()
   let allowBackNavigation = false
   window.addEventListener('popstate', () => {
     if (allowBackNavigation) {
@@ -911,14 +1108,31 @@ function enableBackExitConfirmation() {
       return
     }
     if (closeTopmostOverlay()) {
-      history.pushState({ asaarBackGuard: true }, '', window.location.href)
+      ensureBackGuard()
       return
     }
-    history.pushState({ asaarBackGuard: true }, '', window.location.href)
+    ensureBackGuard()
     showExitConfirmation(() => {
       allowBackNavigation = true
       history.back()
     })
+  })
+  let wasHidden = document.hidden
+  const restoreBackGuard = () => {
+    allowBackNavigation = false
+    ensureBackGuard()
+  }
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) restoreBackGuard()
+  })
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      wasHidden = true
+      return
+    }
+    if (!wasHidden) return
+    wasHidden = false
+    restoreBackGuard()
   })
   window.addEventListener('beforeunload', (event) => {
     if (!isStandalone() || allowBackNavigation) return
@@ -2017,11 +2231,21 @@ function renderSettingsNew() {
     </div>
     <div id="settings-content"></div>
   `)
-  element.querySelector('.modal-close')!.addEventListener('click', () => element.remove())
+  let disposeCurrentTab: () => void = () => undefined
+  const closeSettings = () => {
+    disposeCurrentTab()
+    window.removeEventListener('asaar:session-invalidated', disposeOnSessionChange)
+    element.remove()
+  }
+  const disposeOnSessionChange = () => disposeCurrentTab()
+  window.addEventListener('asaar:session-invalidated', disposeOnSessionChange, { once: true })
+  element.querySelector('.modal-close')!.addEventListener('click', closeSettings)
   const policyTrigger = element.querySelector<HTMLButtonElement>('#settings-policy-trigger')!
   policyTrigger.addEventListener('click', () => openUsagePolicyDialog(policyTrigger))
   const content = element.querySelector<HTMLElement>('#settings-content')!
   const renderTab = (tab: string) => {
+    disposeCurrentTab()
+    disposeCurrentTab = () => undefined
     element.querySelectorAll<HTMLButtonElement>('[data-settings-tab]').forEach((button) => button.classList.toggle('active', button.dataset.settingsTab === tab))
     if (tab === 'currency') {
       content.innerHTML = `
@@ -2125,6 +2349,1159 @@ function renderSettingsNew() {
   })
   renderTab('currency')
 }
+
+function openInvoiceHistoryDialog(returnFocus: HTMLButtonElement) {
+  const user = currentUser
+  if (!user) {
+    showToast('يجب تسجيل الدخول أولًا.')
+    return
+  }
+  const backdrop = document.createElement('div')
+  backdrop.className = 'invoice-history-browser-backdrop'
+  backdrop.innerHTML = `
+    <section class="invoice-history-browser-dialog" role="dialog" aria-modal="true" aria-labelledby="invoice-history-browser-title">
+      <header class="invoice-history-detail-header invoice-history-browser-header">
+        <div>
+          <h3 id="invoice-history-browser-title">سجل الفواتير</h3>
+        </div>
+        <button type="button" class="invoice-history-browser-close" aria-label="إغلاق">${svg('close')}</button>
+      </header>
+      <div class="invoice-history-browser-content"></div>
+    </section>
+  `
+  const content = backdrop.querySelector<HTMLElement>('.invoice-history-browser-content')!
+  let disposeInvoiceHistory: () => void = () => undefined
+  const close = () => {
+    disposeInvoiceHistory()
+    document.removeEventListener('keydown', handleKeydown)
+    window.removeEventListener('asaar:session-invalidated', close)
+    backdrop.remove()
+    if (returnFocus.isConnected) returnFocus.focus()
+  }
+  const handleKeydown = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape'
+      || document.querySelector('.invoice-history-detail-backdrop, .invoice-history-editor-backdrop, .invoice-history-change-log-backdrop, .invoice-export-preview-backdrop')) return
+    close()
+  }
+  backdrop.querySelector<HTMLButtonElement>('.invoice-history-browser-close')!.addEventListener('click', close)
+  backdrop.addEventListener('click', (event) => {
+    if (event.target === backdrop) close()
+  })
+  document.addEventListener('keydown', handleKeydown)
+  window.addEventListener('asaar:session-invalidated', close, { once: true })
+  document.body.append(backdrop)
+  disposeInvoiceHistory = renderInvoiceHistoryList(content)
+}
+
+function renderInvoiceHistoryList(content: HTMLElement): () => void {
+  const user = currentUser
+  if (!user) return () => undefined
+  const ownerId = dataUserId
+  const sessionId = authSessionId
+  const pageSize = 10
+  let activeInvoiceType: InvoiceType = 'wholesale'
+  const visibleLimit: Record<InvoiceType, number> = { wholesale: pageSize, retail: pageSize }
+  let loading = false
+  let remoteHasMore = true
+  let remoteCursor: QueryDocumentSnapshot | null = null
+  let localCursor: InvoiceHistoryCursor | null = null
+  let localHasMore = false
+  let loadingFromLocal = false
+  let loadedLocalPending = false
+  const summaries = new Map<string, InvoiceHistorySummary>()
+  content.innerHTML = `
+    <section class="invoice-history-panel">
+      <div class="invoice-history-type-tabs" role="tablist" aria-label="نوع الفواتير">
+        <button type="button" role="tab" aria-selected="true" class="active" data-invoice-history-type="wholesale">فواتير الجملة</button>
+        <button type="button" role="tab" aria-selected="false" data-invoice-history-type="retail">فواتير المفرق</button>
+      </div>
+      <div class="invoice-history-list" aria-live="polite"></div>
+      <button type="button" class="secondary-button invoice-history-more" hidden>عرض المزيد</button>
+    </section>
+  `
+  const isCurrentPanel = () => content.isConnected
+    && list.isConnected
+    && currentUser?.uid === user.uid
+    && dataUserId === ownerId
+    && authSessionId === sessionId
+  const list = content.querySelector<HTMLElement>('.invoice-history-list')!
+  const moreButton = content.querySelector<HTMLButtonElement>('.invoice-history-more')!
+  const typeTabs = [...content.querySelectorAll<HTMLButtonElement>('[data-invoice-history-type]')]
+  const formatAmount = (value: number, currency: 'usd' | 'syp') => currency === 'syp' ? `${syp(value)} ل.س` : `${money(value)} $`
+  const renderSummaries = () => {
+    const items = [...summaries.values()]
+      .filter((summary) => summary.invoiceType === activeInvoiceType)
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id))
+    const visibleItems = items.slice(0, visibleLimit[activeInvoiceType])
+    list.innerHTML = visibleItems.length ? visibleItems.map((summary) => `
+      <button type="button" class="invoice-history-card ${summary.syncStatus === 'synced' ? 'is-online' : 'is-offline'}" data-invoice-history-id="${escapeHtml(summary.id)}">
+        <span class="invoice-history-card-heading">
+          <strong>فاتورة <bdi dir="ltr">${escapeHtml(summary.number)}</bdi></strong>
+          <time datetime="${escapeHtml(summary.createdAt)}">${escapeHtml(new Date(summary.createdAt).toLocaleString('ar', { dateStyle: 'short', timeStyle: 'short' }))}</time>
+        </span>
+        <span class="invoice-history-card-customer">${escapeHtml(summary.customerName || 'بدون اسم زبون')}</span>
+        <span class="invoice-history-card-meta">
+          <span>${summary.invoiceType === 'retail' ? 'مفرق' : 'جملة'} · ${summary.itemCount} أصناف · ${summary.totalPieces} قطعة${summary.revision > 1 ? ` · ${summary.revision - 1} تعديلات` : ''}</span>
+          <strong>${formatAmount(summary.finalTotal, summary.currency)}</strong>
+        </span>
+        <span class="invoice-history-sync ${summary.syncStatus === 'synced' ? 'is-synced' : 'is-pending'}">${summary.syncStatus === 'synced' ? 'متزامنة' : 'محفوظة دون اتصال'}</span>
+      </button>
+    `).join('') : `<p class="empty-copy">${loading ? 'جارٍ تحميل الفواتير...' : `لا توجد فواتير ${activeInvoiceType === 'retail' ? 'مفرق' : 'جملة'} محفوظة.`}</p>`
+    list.querySelectorAll<HTMLButtonElement>('[data-invoice-history-id]').forEach((card) => {
+      card.addEventListener('click', () => {
+        const summary = summaries.get(card.dataset.invoiceHistoryId || '')
+        if (summary) void openInvoiceHistoryDetail(ownerId, summary, (updatedSummary) => {
+          summaries.set(updatedSummary.id, updatedSummary)
+          renderSummaries()
+        })
+      })
+    })
+    moreButton.hidden = !(items.length > visibleLimit[activeInvoiceType] || remoteHasMore || localHasMore)
+  }
+  const loadPage = async (reset = false) => {
+    if (loading || !isCurrentPanel()) return
+    if (reset) {
+      summaries.clear()
+      remoteCursor = null
+      localCursor = null
+      remoteHasMore = true
+      localHasMore = !navigator.onLine
+      loadingFromLocal = false
+      loadedLocalPending = false
+      if (!navigator.onLine) {
+        loadingFromLocal = true
+        remoteHasMore = false
+      }
+    }
+    loading = true
+    moreButton.disabled = true
+    renderSummaries()
+    let loadError: unknown = null
+    try {
+      while (isCurrentPanel()) {
+        const visibleCount = [...summaries.values()].filter((summary) => summary.invoiceType === activeInvoiceType).length
+        if (visibleCount >= visibleLimit[activeInvoiceType]) break
+        if (navigator.onLine && !loadingFromLocal && remoteHasMore) {
+          let snapshot
+          try {
+            const pageQuery = remoteCursor
+              ? query(invoiceSummariesPath(ownerId), orderBy('createdAt', 'desc'), startAfter(remoteCursor), limit(pageSize))
+              : query(invoiceSummariesPath(ownerId), orderBy('createdAt', 'desc'), limit(pageSize))
+            snapshot = await getDocsFromServer(pageQuery)
+          } catch (error) {
+            console.error('Failed to load invoice history from the server:', error)
+            loadingFromLocal = true
+            remoteHasMore = false
+            localHasMore = true
+            continue
+          }
+          if (!isCurrentPanel()) return
+          remoteHasMore = snapshot.size === pageSize
+          localHasMore = false
+          if (snapshot.docs.length) remoteCursor = snapshot.docs[snapshot.docs.length - 1]
+          for (const documentSnapshot of snapshot.docs) {
+            const summary = parseInvoiceHistorySummary(documentSnapshot.id, documentSnapshot.data())
+            if (!summary) {
+              console.error(`Invalid invoice summary document: ${documentSnapshot.id}`)
+              continue
+            }
+            summaries.set(summary.id, summary)
+            try {
+              await saveInvoiceHistorySummary(ownerId, summary)
+            } catch (error) {
+              console.error('Failed to cache invoice history summary:', error)
+            }
+          }
+          if (reset && !loadedLocalPending) {
+            loadedLocalPending = true
+            try {
+              const localPending = await getInvoiceHistoryPage(ownerId, null, pageSize)
+              localPending.summaries
+                .filter((summary) => summary.syncStatus === 'pending')
+                .forEach((summary) => summaries.set(summary.id, summary))
+            } catch (error) {
+              console.error('Failed to read cached invoice summaries:', error)
+            }
+          }
+          if (!snapshot.size) break
+        } else if (localHasMore || loadingFromLocal) {
+          loadingFromLocal = true
+          remoteHasMore = false
+          const page = await getInvoiceHistoryPage(ownerId, localCursor, pageSize)
+          if (!isCurrentPanel()) return
+          localCursor = page.nextCursor
+          localHasMore = page.hasMore
+          page.summaries.forEach((summary) => summaries.set(summary.id, summary))
+          if (!page.summaries.length) break
+        } else {
+          break
+        }
+      }
+    } catch (error) {
+      console.error('Failed to load invoice history:', error)
+      loadError = error
+    } finally {
+      loading = false
+      if (isCurrentPanel()) {
+        renderSummaries()
+        moreButton.disabled = false
+        if (loadError) {
+          const message = loadError instanceof Error ? loadError.message : 'تعذر تحميل سجل الفواتير.'
+          if (![...summaries.values()].some((summary) => summary.invoiceType === activeInvoiceType)) {
+            list.innerHTML = `<p class="empty-copy">${escapeHtml(message)}</p>`
+          } else {
+            list.insertAdjacentHTML('beforeend', `<p class="invoice-history-load-error">${escapeHtml(message)}</p>`)
+          }
+        }
+      }
+    }
+  }
+  typeTabs.forEach((button) => {
+    button.addEventListener('click', () => {
+      const type = button.dataset.invoiceHistoryType
+      if (type !== 'wholesale' && type !== 'retail') return
+      activeInvoiceType = type
+      typeTabs.forEach((tab) => {
+        const selected = tab === button
+        tab.classList.toggle('active', selected)
+        tab.setAttribute('aria-selected', String(selected))
+      })
+      renderSummaries()
+      if ([...summaries.values()].filter((summary) => summary.invoiceType === type).length < visibleLimit[type]
+        && (remoteHasMore || localHasMore || loadingFromLocal)) void loadPage()
+    })
+  })
+  moreButton.addEventListener('click', () => {
+    visibleLimit[activeInvoiceType] += pageSize
+    void loadPage()
+  })
+  void syncPendingInvoiceHistory(ownerId).then(() => loadPage(true))
+  const refreshOnReconnect = () => {
+    if (!isCurrentPanel()) return
+    loadingFromLocal = false
+    void syncPendingInvoiceHistory(ownerId).then(() => loadPage(true))
+  }
+  window.addEventListener('online', refreshOnReconnect)
+  return () => window.removeEventListener('online', refreshOnReconnect)
+}
+
+function invoiceHistoryExportRows(detail: InvoiceHistoryDetail): InvoiceExportRow[] {
+  return detail.items.map((item) => ({
+    product: {
+      id: item.productId,
+      name: item.name,
+      price: item.price,
+      number: 0,
+      storedNumber: false,
+      categoryId: null,
+      isFavorite: false,
+    },
+    quantity: item.quantity,
+    price: item.price,
+    total: item.price * item.quantity,
+  }))
+}
+
+async function openInvoiceHistoryDetail(
+  ownerId: string,
+  summary: InvoiceHistorySummary,
+  onUpdated?: (summary: InvoiceHistorySummary) => void,
+) {
+  const sessionId = authSessionId
+  const isCurrentSession = () => currentUser !== null && dataUserId === ownerId && authSessionId === sessionId
+  try {
+    let detail = await getInvoiceHistoryDetail(ownerId, summary.id)
+    if (navigator.onLine && (!detail || detail.revision < summary.revision)) {
+      try {
+        const snapshot = await getDocFromServer(doc(db, 'users', ownerId, 'invoices', summary.id))
+        if (snapshot.exists()) {
+          const remoteDetail = parseInvoiceHistoryDetail(snapshot.id, snapshot.data())
+          if (remoteDetail) detail = remoteDetail
+          else console.error(`Invalid invoice detail document: ${summary.id}`)
+        }
+        if (detail) {
+          try {
+            await saveInvoiceHistory(ownerId, invoiceHistorySummary(detail), detail)
+          } catch (error) {
+            console.error('Failed to cache invoice history details:', error)
+          }
+        }
+      } catch (error) {
+        console.error('Failed to refresh invoice history details:', error)
+        if (!detail) throw error
+        showToast('تعذر الاتصال؛ عُرضت النسخة المحفوظة على هذا الجهاز.')
+      }
+    }
+    if (!isCurrentSession()) return
+    if (!detail) {
+      showToast(isFirestoreReadOnly()
+        ? 'تفاصيل هذه الفاتورة غير محفوظة على هذا الجهاز. اتصل بالإنترنت لفتحها.'
+        : 'تعذر العثور على تفاصيل هذه الفاتورة.')
+      return
+    }
+    renderInvoiceHistoryDetail(ownerId, detail, onUpdated)
+  } catch (error) {
+    console.error('Failed to load invoice history details:', error)
+    if (isCurrentSession()) showToast(error instanceof Error ? error.message : 'تعذر تحميل تفاصيل الفاتورة.')
+  }
+}
+
+function renderInvoiceHistoryDetail(
+  ownerId: string,
+  detail: InvoiceHistoryDetail,
+  onUpdated?: (summary: InvoiceHistorySummary) => void,
+) {
+  const backdrop = document.createElement('div')
+  backdrop.className = 'invoice-history-detail-backdrop'
+  const formatAmount = (value: number) => detail.currency === 'syp' ? `${syp(value)} ل.س` : `${money(value)} $`
+  const discountSummary = detail.discount
+    ? `<p class="invoice-history-detail-discount">${detail.discount.mode === 'percentage' ? `خصم ${detail.discount.value}%` : 'خصم'}: ${formatAmount(detail.discount.amount)}</p>`
+    : ''
+  backdrop.innerHTML = `
+    <section class="invoice-history-detail-dialog" role="dialog" aria-modal="true" aria-labelledby="invoice-history-detail-title">
+      <header class="invoice-history-detail-header">
+        <div>
+          <h3 id="invoice-history-detail-title">فاتورة <bdi dir="ltr">${escapeHtml(detail.number)}</bdi></h3>
+          <p>${escapeHtml(new Date(detail.createdAt).toLocaleString('ar', { dateStyle: 'medium', timeStyle: 'short' }))} · ${detail.invoiceType === 'retail' ? 'مفرق' : 'جملة'}${detail.revision > 1 ? ` · ${detail.revision - 1} تعديلات` : ''}</p>
+        </div>
+        ${detail.revision > 1 ? `<button type="button" class="invoice-history-detail-changes" aria-label="سجل التغييرات" title="سجل التغييرات">${historySvg}</button>` : ''}
+        <button type="button" class="invoice-history-detail-close" aria-label="إغلاق">${svg('close')}</button>
+      </header>
+      <div class="invoice-history-detail-body">
+        <dl class="invoice-history-detail-customer">
+          <div><dt>الزبون</dt><dd>${escapeHtml(detail.customerName || 'غير محدد')}</dd></div>
+          ${detail.customerPhone ? `<div><dt>الهاتف</dt><dd dir="ltr">${escapeHtml(detail.customerPhone)}</dd></div>` : ''}
+          ${detail.organizerName ? `<div><dt>منظّم الفاتورة</dt><dd>${escapeHtml(detail.organizerName)}</dd></div>` : ''}
+        </dl>
+        <div class="invoice-history-detail-items">
+          <div class="invoice-history-detail-item invoice-history-detail-item-header"><span>الصنف</span><span>الكمية</span><span>السعر</span><span>الإجمالي</span></div>
+          ${detail.items.map((item) => `<div class="invoice-history-detail-item"><span>${escapeHtml(item.name)}</span><span>${item.quantity}</span><span>${formatAmount(item.price)}</span><strong>${formatAmount(item.price * item.quantity)}</strong></div>`).join('')}
+        </div>
+        ${discountSummary}
+        <p class="invoice-history-detail-total">الإجمالي النهائي <strong>${formatAmount(detail.finalTotal)}</strong></p>
+        <label class="invoice-history-export-format">صيغة إعادة التصدير
+          <select class="invoice-history-export-select">
+            <option value="image-high" ${detail.outputFormat === 'image-high' ? 'selected' : ''}>صورة فائقة الجودة</option>
+            <option value="image" ${detail.outputFormat === 'image' ? 'selected' : ''}>صورة PNG</option>
+            <option value="excel" ${detail.outputFormat === 'excel' ? 'selected' : ''}>ملف Excel</option>
+          </select>
+        </label>
+      </div>
+      <footer class="invoice-history-detail-actions">
+        <button type="button" class="secondary-button invoice-history-detail-edit">تعديل</button>
+        <button type="button" class="primary-button invoice-history-detail-export">إعادة التصدير</button>
+      </footer>
+    </section>
+  `
+  const close = () => {
+    document.removeEventListener('keydown', handleKeydown)
+    window.removeEventListener('asaar:session-invalidated', close)
+    backdrop.remove()
+  }
+  const handleKeydown = (event: KeyboardEvent) => {
+    if (event.key === 'Escape'
+      && !document.querySelector('.invoice-export-preview-backdrop')
+      && !document.querySelector('.invoice-history-editor-backdrop')
+      && !document.querySelector('.invoice-history-change-log-backdrop')) close()
+  }
+  backdrop.querySelector<HTMLButtonElement>('.invoice-history-detail-close')!.addEventListener('click', close)
+  backdrop.querySelector<HTMLButtonElement>('.invoice-history-detail-edit')?.addEventListener('click', () => {
+    openInvoiceHistoryEditor(ownerId, detail, backdrop, onUpdated)
+  })
+  backdrop.querySelector<HTMLButtonElement>('.invoice-history-detail-changes')?.addEventListener('click', () => {
+    void openInvoiceHistoryChangeLog(ownerId, detail)
+  })
+  backdrop.addEventListener('click', (event) => {
+    if (event.target === backdrop) close()
+  })
+  backdrop.querySelector<HTMLButtonElement>('.invoice-history-detail-export')!.addEventListener('click', (event) => {
+    const button = event.currentTarget as HTMLButtonElement
+    const outputFormat = backdrop.querySelector<HTMLSelectElement>('.invoice-history-export-select')!.value
+    if (outputFormat !== 'image' && outputFormat !== 'image-high' && outputFormat !== 'excel') return
+    const quantities = new Map(invoiceHistoryExportRows(detail).map((row) => [row.product.id, row.quantity]))
+    void previewAndExportInvoice(
+      button,
+      detail.invoiceType,
+      quantities,
+      new Map(),
+      detail.customerName,
+      detail.customerPhone,
+      detail.organizerName,
+      detail.discount,
+      detail.currency,
+      async () => detail.number,
+      outputFormat,
+      backdrop,
+      close,
+      detail,
+    )
+  })
+  document.addEventListener('keydown', handleKeydown)
+  window.addEventListener('asaar:session-invalidated', close, { once: true })
+  document.body.append(backdrop)
+}
+
+function openInvoiceHistoryEditor(
+  ownerId: string,
+  original: InvoiceHistoryDetail,
+  sourceBackdrop: HTMLElement,
+  onUpdated?: (summary: InvoiceHistorySummary) => void,
+) {
+  if (original.syncStatus !== 'synced') {
+    showToast('انتظر مزامنة الفاتورة قبل تعديلها.')
+    return
+  }
+  if (!navigator.onLine || isFirestoreReadOnly()) {
+    showToast('يلزم الاتصال بالخادم لتعديل فاتورة محفوظة؛ يمكنك عرضها أو إعادة تصديرها دون اتصال.')
+    return
+  }
+  const sessionId = authSessionId
+  const isCurrentEditor = () => currentUser !== null && dataUserId === ownerId && authSessionId === sessionId
+  const backdrop = document.createElement('div')
+  backdrop.className = 'invoice-history-editor-backdrop'
+  const priceStep = original.currency === 'syp' ? '1' : '0.01'
+  let saving = false
+  backdrop.innerHTML = `
+    <section class="invoice-history-editor-dialog" role="dialog" aria-modal="true" aria-labelledby="invoice-history-editor-title">
+      <header class="invoice-history-detail-header">
+        <div>
+          <h3 id="invoice-history-editor-title">تعديل الفاتورة <bdi dir="ltr">${escapeHtml(original.number)}</bdi></h3>
+          <p>سيُحدَّث سجل الفاتورة نفسه، وتُحفظ تفاصيل التغييرات فقط.</p>
+        </div>
+        <button type="button" class="invoice-history-editor-close" aria-label="إغلاق">${svg('close')}</button>
+      </header>
+      <div class="invoice-history-editor-body">
+        <label>اسم الزبون<input class="invoice-history-edit-customer" type="text" maxlength="80" value="${escapeHtml(original.customerName)}"></label>
+        <label>رقم الهاتف<input class="invoice-history-edit-phone" type="tel" maxlength="24" value="${escapeHtml(original.customerPhone)}"></label>
+        <label>منظّم الفاتورة<input class="invoice-history-edit-organizer" type="text" maxlength="80" value="${escapeHtml(original.organizerName)}"></label>
+        <div class="invoice-history-edit-items">
+          ${original.items.map((item, index) => `
+            <div class="invoice-history-edit-item" data-history-edit-item="${index}" data-history-item-id="${escapeHtml(item.productId)}">
+              <label>الصنف<input data-history-edit-name type="text" maxlength="120" value="${escapeHtml(item.name)}"></label>
+              <label>الكمية<input data-history-edit-quantity type="number" min="1" step="1" inputmode="numeric" value="${item.quantity}"></label>
+              <label>سعر الوحدة<input data-history-edit-price type="number" min="${priceStep}" step="${priceStep}" inputmode="decimal" value="${item.price}"></label>
+              <button type="button" class="invoice-history-edit-remove" data-history-edit-remove aria-label="إزالة ${escapeHtml(item.name)}">إزالة</button>
+            </div>
+          `).join('')}
+        </div>
+        <button type="button" class="secondary-button invoice-history-edit-add">إضافة صنف</button>
+        <label>صيغة إعادة التصدير
+          <select class="invoice-history-edit-format">
+            <option value="image-high" ${original.outputFormat === 'image-high' ? 'selected' : ''}>صورة فائقة الجودة</option>
+            <option value="image" ${original.outputFormat === 'image' ? 'selected' : ''}>صورة PNG</option>
+            <option value="excel" ${original.outputFormat === 'excel' ? 'selected' : ''}>ملف Excel</option>
+          </select>
+        </label>
+        <p class="invoice-history-edit-error" role="alert"></p>
+      </div>
+      <footer class="invoice-history-detail-actions">
+        <button type="button" class="secondary-button invoice-history-editor-cancel">إلغاء</button>
+        <button type="button" class="primary-button invoice-history-editor-confirm">حفظ التعديل</button>
+      </footer>
+    </section>
+  `
+  const close = () => {
+    if (saving && isCurrentEditor()) return
+    document.removeEventListener('keydown', handleKeydown)
+    window.removeEventListener('asaar:session-invalidated', close)
+    backdrop.remove()
+  }
+  const handleKeydown = (event: KeyboardEvent) => {
+    if (event.key === 'Escape' && !document.querySelector('.invoice-export-preview-backdrop')) close()
+  }
+  backdrop.querySelector<HTMLButtonElement>('.invoice-history-editor-close')!.addEventListener('click', close)
+  backdrop.querySelector<HTMLButtonElement>('.invoice-history-editor-cancel')!.addEventListener('click', close)
+  backdrop.querySelectorAll<HTMLButtonElement>('[data-history-edit-remove]').forEach((removeButton) => {
+    removeButton.addEventListener('click', () => {
+      const row = removeButton.closest<HTMLElement>('[data-history-edit-item]')
+      if (!row) return
+      const removed = row.classList.toggle('is-removed')
+      removeButton.setAttribute('aria-pressed', String(removed))
+      removeButton.textContent = removed ? 'استعادة' : 'إزالة'
+    })
+  })
+  let newItemIndex = original.items.length
+  const createEditItemRow = (productId: string, name: string, quantity: number, price: number, index: number) => {
+    const row = document.createElement('div')
+    row.className = 'invoice-history-edit-item'
+    row.dataset.historyEditItem = String(index)
+    row.dataset.historyItemId = productId
+    row.innerHTML = `
+      <label>الصنف<input data-history-edit-name type="text" maxlength="120" value="${escapeHtml(name)}"></label>
+      <label>الكمية<input data-history-edit-quantity type="number" min="1" step="1" inputmode="numeric" value="${quantity}"></label>
+      <label>سعر الوحدة<input data-history-edit-price type="number" min="${priceStep}" step="${priceStep}" inputmode="decimal" value="${price}"></label>
+      <button type="button" class="invoice-history-edit-remove" data-history-edit-remove>إزالة</button>
+    `
+    row.querySelector<HTMLButtonElement>('[data-history-edit-remove]')!.addEventListener('click', (event) => {
+      const button = event.currentTarget as HTMLButtonElement
+      const removed = row.classList.toggle('is-removed')
+      button.setAttribute('aria-pressed', String(removed))
+      button.textContent = removed ? 'استعادة' : 'إزالة'
+    })
+    return row
+  }
+  const openProductPicker = () => {
+    type EditableInvoiceItem = { productId: string; name: string; quantity: number; price: number | null }
+    const itemsByProductId = new Map<string, EditableInvoiceItem>()
+    const selectedQuantities = new Map<string, number>()
+    backdrop.querySelectorAll<HTMLElement>('[data-history-edit-item]').forEach((row) => {
+      const productId = row.dataset.historyItemId
+      if (!productId) return
+      const name = row.querySelector<HTMLInputElement>('[data-history-edit-name]')!.value.trim()
+      const quantity = Math.max(1, Math.floor(Number(row.querySelector<HTMLInputElement>('[data-history-edit-quantity]')!.value) || 1))
+      const rawPrice = Number(row.querySelector<HTMLInputElement>('[data-history-edit-price]')!.value)
+      const price = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : null
+      const previous = itemsByProductId.get(productId)
+      itemsByProductId.set(productId, {
+        productId,
+        name: previous?.name || name,
+        quantity: (previous?.quantity || 0) + quantity,
+        price: previous?.price ?? price,
+      })
+      if (!row.classList.contains('is-removed')) {
+        selectedQuantities.set(productId, (selectedQuantities.get(productId) || 0) + quantity)
+      }
+    })
+    const registeredProductIds = new Set(products.map((product) => product.id))
+    const pickerProducts = [
+      ...products,
+      ...[...itemsByProductId.values()]
+        .filter((item) => !registeredProductIds.has(item.productId))
+        .map((item): Product => ({
+          id: item.productId,
+          name: item.name,
+          price: item.price || 0,
+          number: 0,
+          storedNumber: false,
+          categoryId: null,
+          isFavorite: false,
+        })),
+    ]
+    const picker = document.createElement('div')
+    picker.className = 'invoice-history-product-picker-backdrop'
+    picker.innerHTML = `
+      <section class="invoice-history-product-picker-dialog" role="dialog" aria-modal="true" aria-labelledby="invoice-history-product-picker-title">
+        <header class="invoice-history-product-picker-header">
+          <div>
+            <h3 id="invoice-history-product-picker-title">اختيار أصناف الفاتورة</h3>
+            <p>الأسعار المعروضة: ${original.invoiceType === 'retail' ? 'مفرق' : 'جملة'} · الأصناف الحالية محددة بكمياتها</p>
+          </div>
+          <button type="button" class="invoice-history-product-picker-close" aria-label="إغلاق">${svg('close')}</button>
+        </header>
+        <div class="invoice-search-row">
+          <div class="invoice-search search-box">${svg('search')}<input type="search" data-history-product-search placeholder="ابحث عن قطعة..." autocomplete="off"></div>
+          <button type="button" class="invoice-sort-selected" data-history-product-sort aria-pressed="false">${svg('arrowUp')}<span>ترتيب المحددة</span></button>
+        </div>
+        <p class="invoice-history-product-picker-status" role="status">${original.currency === 'syp' && settings.exchangeRate <= 0 ? 'لا يمكن إضافة أصناف إلى فاتورة بالليرة قبل ضبط سعر الصرف من الإعدادات.' : ''}</p>
+        <div class="invoice-product-list invoice-history-product-picker-list" data-history-product-list></div>
+        <div class="invoice-summary invoice-history-product-picker-summary" data-history-product-summary></div>
+        <footer class="invoice-history-product-picker-actions">
+          <button type="button" class="secondary-button" data-history-product-cancel>إلغاء</button>
+          <button type="button" class="primary-button" data-history-product-confirm disabled>تطبيق الأصناف المحددة</button>
+        </footer>
+      </section>
+    `
+    const searchInput = picker.querySelector<HTMLInputElement>('[data-history-product-search]')!
+    const list = picker.querySelector<HTMLElement>('[data-history-product-list]')!
+    const summary = picker.querySelector<HTMLElement>('[data-history-product-summary]')!
+    const sortButton = picker.querySelector<HTMLButtonElement>('[data-history-product-sort]')!
+    const status = picker.querySelector<HTMLElement>('.invoice-history-product-picker-status')!
+    const confirmButton = picker.querySelector<HTMLButtonElement>('[data-history-product-confirm]')!
+    let sortSelectedFirst = false
+    const closePicker = () => {
+      document.removeEventListener('keydown', handlePickerKeydown, true)
+      window.removeEventListener('asaar:session-invalidated', closePicker)
+      picker.remove()
+      backdrop.querySelector<HTMLButtonElement>('.invoice-history-edit-add')?.focus()
+    }
+    const handlePickerKeydown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      closePicker()
+    }
+    const unitPrice = (product: Product) => {
+      const currentItem = itemsByProductId.get(product.id)
+      if (currentItem) return currentItem.price
+      if (!Number.isFinite(product.price) || product.price <= 0) return null
+      const usdPrice = original.invoiceType === 'retail' ? getRetailPrice(product.price) : product.price
+      if (!Number.isFinite(usdPrice) || usdPrice <= 0) return null
+      if (original.currency === 'syp') return settings.exchangeRate > 0 ? Math.round(usdPrice * settings.exchangeRate) : null
+      return usdPrice
+    }
+    const formatPrice = (value: number) => original.currency === 'syp' ? `${syp(value)} ل.س` : `${money(value)}$`
+    const update = () => {
+      const term = searchInput.value.trim().toLocaleLowerCase('ar')
+      const visible = pickerProducts
+        .filter((product) => product.name.toLocaleLowerCase('ar').includes(term))
+        .sort((left, right) => {
+          if (sortSelectedFirst) {
+            const leftSelected = selectedQuantities.has(left.id)
+            const rightSelected = selectedQuantities.has(right.id)
+            if (leftSelected !== rightSelected) return leftSelected ? -1 : 1
+          }
+          return compareSearchRelevance(left, right, term)
+        })
+      const selectedOrder = sortSelectedFirst
+          ? pickerProducts.filter((product) => selectedQuantities.has(product.id)).sort(naturalSort).map((product) => product.id)
+        : [...selectedQuantities.keys()]
+      const selectedNumbers = new Map(selectedOrder.map((id, index) => [id, index + 1]))
+      sortButton.setAttribute('aria-pressed', String(sortSelectedFirst))
+      sortButton.querySelector('span')!.textContent = sortSelectedFirst ? 'إلغاء الترتيب' : 'ترتيب المحددة'
+      list.innerHTML = visible.length ? visible.map((product) => {
+        const quantity = selectedQuantities.get(product.id) || 0
+        const selectedNumber = selectedNumbers.get(product.id)
+        const price = unitPrice(product)
+        const unpriced = price === null
+        const isExactSearchMatch = Boolean(term) && product.name.trim().toLocaleLowerCase('ar') === term
+        const displayName = itemsByProductId.get(product.id)?.name || product.name
+        const secondaryPrice = price !== null && original.currency === 'usd' && settings.syriaEnabled && settings.exchangeRate > 0
+          ? `<span class="invoice-product-secondary-price"><bdi class="invoice-product-secondary-amount" dir="ltr">${syp(Math.round(price * settings.exchangeRate))}</bdi><span class="invoice-product-secondary-currency">ل.س</span></span>`
+          : ''
+        return `
+          <div class="invoice-product-row ${quantity ? 'is-selected' : ''} ${unpriced ? 'is-unpriced' : ''} ${isExactSearchMatch ? 'is-exact-search-match' : ''}" data-history-product-row="${escapeHtml(product.id)}">
+            <div class="invoice-product-main">
+              ${product.imageUrl ? `<button type="button" class="invoice-product-image-trigger" data-history-product-image="${escapeHtml(product.imageUrl)}" data-product-name="${escapeHtml(displayName)}" aria-label="عرض صورة ${escapeHtml(displayName)}"><img class="invoice-product-image" src="${escapeHtml(optimizedProductImageUrl(product.imageUrl))}" alt="" loading="lazy"></button>` : ''}
+              <button type="button" class="invoice-product-select" aria-label="${quantity ? 'إلغاء تحديد' : 'تحديد'} ${escapeHtml(displayName)}" aria-pressed="${quantity > 0}" ${unpriced && !quantity ? 'disabled' : ''}>
+                <span class="invoice-product-name" title="${escapeHtml(displayName)}">${highlightProductName(displayName, term)}</span>
+              </button>
+            </div>
+            <div class="invoice-product-prices"><div class="invoice-product-price-values">${unpriced ? '<span class="invoice-product-price">غير مسعر</span>' : `<span class="invoice-product-price">${formatPrice(price)}</span>${secondaryPrice}`}</div></div>
+            <div class="invoice-quantity-controls" dir="ltr">
+              <div class="invoice-quantity-step-stack">
+                <button type="button" class="invoice-quantity-step" data-history-product-step="up" aria-label="زيادة كمية ${escapeHtml(displayName)}" ${quantity ? '' : 'disabled'}>${svg('arrowUp')}</button>
+                <button type="button" class="invoice-quantity-step" data-history-product-step="down" aria-label="إنقاص كمية ${escapeHtml(displayName)}" ${quantity > 1 ? '' : 'disabled'}>${svg('arrowDown')}</button>
+              </div>
+              <input class="invoice-quantity" type="number" min="1" step="1" inputmode="numeric" data-history-product-quantity value="${quantity || 1}" ${quantity ? '' : 'disabled'} aria-label="كمية ${escapeHtml(displayName)}">
+            </div>
+            ${selectedNumber ? `<span class="invoice-product-number">${selectedNumber}</span>` : ''}
+          </div>
+        `
+      }).join('') : '<p class="empty-copy">لا توجد منتجات مطابقة للبحث.</p>'
+      updateSummary()
+      list.querySelectorAll<HTMLElement>('[data-history-product-row]').forEach((row) => {
+        row.addEventListener('click', (event) => {
+          if (event.target instanceof Element && event.target.closest('.invoice-quantity-controls, .invoice-product-image-trigger')) return
+          const id = row.dataset.historyProductRow!
+          const product = pickerProducts.find((item) => item.id === id)
+          if (!product || (!selectedQuantities.has(id) && unitPrice(product) === null)) return
+          if (selectedQuantities.has(id)) selectedQuantities.delete(id)
+          else selectedQuantities.set(id, 1)
+          update()
+        })
+      })
+      list.querySelectorAll<HTMLButtonElement>('.invoice-product-image-trigger').forEach((trigger) => {
+        trigger.addEventListener('click', (event) => {
+          event.stopPropagation()
+          showProductImage(trigger.dataset.historyProductImage!, trigger.dataset.productName!, trigger)
+        })
+        trigger.querySelector('img')?.addEventListener('error', () => trigger.remove(), { once: true })
+      })
+      list.querySelectorAll<HTMLInputElement>('[data-history-product-quantity]').forEach((quantityInput) => {
+        const updateQuantity = () => {
+          const row = quantityInput.closest<HTMLElement>('[data-history-product-row]')
+          const id = row?.dataset.historyProductRow
+          if (!id) return
+          const quantity = Math.max(1, Math.floor(Number(quantityInput.value) || 1))
+          selectedQuantities.set(id, quantity)
+          const decreaseButton = row.querySelector<HTMLButtonElement>('[data-history-product-step="down"]')
+          if (decreaseButton) decreaseButton.disabled = quantity <= 1
+          updateSummary()
+        }
+        quantityInput.addEventListener('input', updateQuantity)
+        quantityInput.addEventListener('blur', () => {
+          const quantity = Math.max(1, Math.floor(Number(quantityInput.value) || 1))
+          quantityInput.value = String(quantity)
+          const id = quantityInput.closest<HTMLElement>('[data-history-product-row]')?.dataset.historyProductRow
+          if (id) selectedQuantities.set(id, quantity)
+          updateSummary()
+        })
+      })
+      list.querySelectorAll<HTMLButtonElement>('[data-history-product-step]').forEach((stepButton) => {
+        stepButton.addEventListener('click', (event) => {
+          event.stopPropagation()
+          const row = stepButton.closest<HTMLElement>('[data-history-product-row]')
+          const id = row?.dataset.historyProductRow
+          if (!row || !id) return
+          const current = selectedQuantities.get(id) || 1
+          const quantity = Math.max(1, current + (stepButton.dataset.historyProductStep === 'up' ? 1 : -1))
+          selectedQuantities.set(id, quantity)
+          row.querySelector<HTMLInputElement>('[data-history-product-quantity]')!.value = String(quantity)
+          const decreaseButton = row.querySelector<HTMLButtonElement>('[data-history-product-step="down"]')
+          if (decreaseButton) decreaseButton.disabled = quantity <= 1
+          updateSummary()
+        })
+      })
+    }
+    const updateSummary = () => {
+      let pieces = 0
+      let total = 0
+      const hasUnpricedSelection = [...selectedQuantities.keys()].some((id) => {
+        const product = pickerProducts.find((item) => item.id === id)
+        return !product || unitPrice(product) === null
+      })
+      selectedQuantities.forEach((quantity, id) => {
+        const product = pickerProducts.find((item) => item.id === id)
+        const price = product ? unitPrice(product) : null
+        if (price === null) return
+        pieces += quantity
+        total += price * quantity
+      })
+      summary.innerHTML = `
+        <div><span>عدد الأصناف</span><strong>${selectedQuantities.size}</strong></div>
+        <div><span>عدد القطع</span><strong>${pieces}</strong></div>
+        <div class="invoice-summary-total"><span>الإجمالي</span><strong>${formatPrice(total)}</strong></div>
+      `
+      const statusMessages = [
+        original.currency === 'syp' && settings.exchangeRate <= 0
+          ? 'لا يمكن إضافة أصناف جديدة إلى فاتورة بالليرة قبل ضبط سعر الصرف؛ أسعار الأصناف الحالية محفوظة.'
+          : '',
+        hasUnpricedSelection ? 'أدخل سعرًا صالحًا لكل صنف محدد قبل تطبيق التغييرات.' : '',
+        pickerProducts.length ? '' : 'لا توجد أصناف مسجلة لإضافتها.',
+      ].filter(Boolean)
+      status.textContent = statusMessages.join(' ')
+      confirmButton.disabled = selectedQuantities.size === 0 || hasUnpricedSelection
+      confirmButton.textContent = selectedQuantities.size ? `تطبيق الأصناف المحددة (${selectedQuantities.size})` : 'تطبيق الأصناف المحددة'
+    }
+    sortButton.addEventListener('click', () => {
+      sortSelectedFirst = !sortSelectedFirst
+      update()
+      if (sortSelectedFirst) list.scrollTop = 0
+    })
+    searchInput.addEventListener('input', update)
+    picker.querySelector<HTMLButtonElement>('.invoice-history-product-picker-close')!.addEventListener('click', closePicker)
+    picker.querySelector<HTMLButtonElement>('[data-history-product-cancel]')!.addEventListener('click', closePicker)
+    confirmButton.addEventListener('click', () => {
+      const editItems = backdrop.querySelector<HTMLElement>('.invoice-history-edit-items')!
+      const invalidSelection = [...selectedQuantities.keys()].some((productId) => {
+        const product = pickerProducts.find((item) => item.id === productId)
+        return !product || unitPrice(product) === null
+      })
+      if (invalidSelection) {
+        status.textContent = 'أدخل سعرًا صالحًا لكل صنف محدد قبل تطبيق التغييرات.'
+        return
+      }
+      editItems.replaceChildren()
+      selectedQuantities.forEach((quantity, productId) => {
+        const product = pickerProducts.find((item) => item.id === productId)
+        const currentItem = itemsByProductId.get(productId)
+        const price = currentItem?.price ?? (product ? unitPrice(product) : null)
+        if (!product || price === null) return
+        editItems.append(createEditItemRow(product.id, currentItem?.name || product.name, quantity, price, newItemIndex))
+        newItemIndex += 1
+      })
+      closePicker()
+    })
+    picker.addEventListener('click', (event) => {
+      if (event.target === picker) closePicker()
+    })
+    document.addEventListener('keydown', handlePickerKeydown, true)
+    window.addEventListener('asaar:session-invalidated', closePicker, { once: true })
+    document.body.append(picker)
+    update()
+    searchInput.focus()
+  }
+  backdrop.querySelector<HTMLButtonElement>('.invoice-history-edit-add')!.addEventListener('click', openProductPicker)
+  backdrop.querySelector<HTMLButtonElement>('.invoice-history-editor-confirm')!.addEventListener('click', async (event) => {
+    const confirmButton = event.currentTarget as HTMLButtonElement
+    const error = backdrop.querySelector<HTMLElement>('.invoice-history-edit-error')!
+    const items: InvoiceHistoryDetail['items'] = []
+    for (const row of backdrop.querySelectorAll<HTMLElement>('[data-history-edit-item]:not(.is-removed)')) {
+      const index = Number(row.dataset.historyEditItem)
+      const originalItem = original.items[index]
+      const name = row.querySelector<HTMLInputElement>('[data-history-edit-name]')!.value.trim()
+      const quantityInput = row.querySelector<HTMLInputElement>('[data-history-edit-quantity]')!
+      const priceInput = row.querySelector<HTMLInputElement>('[data-history-edit-price]')!
+      const quantity = Number(quantityInput.value)
+      const rawPrice = Number(priceInput.value)
+      const price = Number(rawPrice.toFixed(original.currency === 'syp' ? 0 : 2))
+      if (!name || !Number.isSafeInteger(quantity) || quantity < 1 || !Number.isFinite(price) || price <= 0) {
+        error.textContent = 'تحقق من أسماء وكميات وأسعار الأصناف؛ يجب أن تكون القيم مطابقة وصحيحة.'
+        return
+      }
+      items.push({
+        productId: row.dataset.historyItemId || originalItem?.productId || `custom-${index}`,
+        name,
+        quantity,
+        price,
+      })
+    }
+    if (!items.length) {
+      error.textContent = 'يجب إبقاء صنف واحد على الأقل في الفاتورة.'
+      return
+    }
+    const invoiceTotal = Number(items.reduce((total, item) => total + item.price * item.quantity, 0).toFixed(original.currency === 'syp' ? 0 : 2))
+    let discount = original.discount ? { ...original.discount } : null
+    if (discount) {
+      const rawAmount = discount.mode === 'percentage' ? invoiceTotal * discount.value / 100 : discount.amount
+      discount.amount = Math.min(invoiceTotal, original.currency === 'syp' ? Math.round(rawAmount) : Number(rawAmount.toFixed(2)))
+      if (!discount.amount) discount = null
+    }
+    const outputFormat = backdrop.querySelector<HTMLSelectElement>('.invoice-history-edit-format')!.value
+    if (outputFormat !== 'image' && outputFormat !== 'image-high' && outputFormat !== 'excel') {
+      error.textContent = 'اختر صيغة تصدير صالحة.'
+      return
+    }
+    const updated: InvoiceHistoryDetail = {
+      ...original,
+      customerName: backdrop.querySelector<HTMLInputElement>('.invoice-history-edit-customer')!.value.trim(),
+      customerPhone: backdrop.querySelector<HTMLInputElement>('.invoice-history-edit-phone')!.value.trim(),
+      organizerName: backdrop.querySelector<HTMLInputElement>('.invoice-history-edit-organizer')!.value.trim(),
+      invoiceTotal,
+      finalTotal: Number((invoiceTotal - (discount?.amount || 0)).toFixed(original.currency === 'syp' ? 0 : 2)),
+      itemCount: items.length,
+      totalPieces: items.reduce((total, item) => total + item.quantity, 0),
+      revision: original.revision + 1,
+      syncStatus: 'synced',
+      changeLogStartRevision: original.changeLogStartRevision || Math.max(2, original.revision),
+      discount,
+      items,
+      outputFormat,
+    }
+    const formatAmount = (value: number) => original.currency === 'syp' ? `${syp(value)} ل.س` : `${money(value)} $`
+    const updatedDescriptions = invoiceHistoryChangeEvents(original, updated, formatAmount)
+    if (!updatedDescriptions.length) {
+      error.textContent = 'لم تُجرِ أي تغييرات على الفاتورة.'
+      return
+    }
+    let changes = invoiceHistoryChangeRecords(updated.revision, updatedDescriptions)
+    confirmButton.disabled = true
+    confirmButton.textContent = 'جارٍ حفظ التعديل...'
+    error.textContent = ''
+    saving = true
+    try {
+      if (!isCurrentEditor()) throw new Error('انتهت جلسة تسجيل الدخول؛ سجّل الدخول مجددًا قبل حفظ التعديل.')
+      if (!original.changeLogStartRevision && original.revision > 1) {
+        const previousRevision = original.revision - 1
+        let legacyPrevious: InvoiceHistoryDetail | null = null
+        try {
+          const snapshot = await getDocFromServer(doc(db, 'users', ownerId, 'invoices', original.id, 'revisions', String(previousRevision)))
+          if (snapshot.exists()) legacyPrevious = parseInvoiceHistoryDetail(snapshot.id, snapshot.data())
+        } catch (readError) {
+          console.error('Failed to load the latest legacy invoice snapshot:', readError)
+        }
+        if (!legacyPrevious || legacyPrevious.revision !== previousRevision) {
+          try {
+            const page = await getInvoiceHistoryRevisionPage(ownerId, original.id, original.revision, 1)
+            legacyPrevious = page.revisions.find((revision) => revision.revision === previousRevision) ?? null
+          } catch (readError) {
+            console.error('Failed to load the latest local invoice snapshot:', readError)
+          }
+        }
+        if (!legacyPrevious || legacyPrevious.revision !== previousRevision) {
+          throw new Error('تعذر قراءة سجل التعديلات السابق لهذه الفاتورة، لذلك لم يُحفظ التعديل. تحقق من الاتصال ثم حاول مجددًا.')
+        }
+        const previousDescriptions = invoiceHistoryChangeEvents(legacyPrevious, original, formatAmount)
+        changes = [
+          ...invoiceHistoryChangeRecords(original.revision, previousDescriptions),
+          ...changes,
+        ]
+      }
+      const savedLocally = await saveInvoiceHistoryEditRecord(ownerId, original, updated, changes)
+      saving = false
+      if (!isCurrentEditor()) {
+        close()
+        return
+      }
+      close()
+      sourceBackdrop.remove()
+      onUpdated?.(invoiceHistorySummary(updated))
+      renderInvoiceHistoryDetail(ownerId, updated, onUpdated)
+      showToast(savedLocally
+        ? 'تم حفظ تعديل الفاتورة بنجاح.'
+        : 'تم حفظ التعديل في الحساب، لكن تعذر تحديث النسخة المحلية على هذا الجهاز.')
+    } catch (saveError) {
+      console.error('Failed to save invoice history edit:', saveError)
+      saving = false
+      confirmButton.disabled = false
+      confirmButton.textContent = 'حفظ التعديل'
+      error.textContent = saveError instanceof Error ? saveError.message : 'تعذر حفظ تعديل الفاتورة.'
+    }
+  })
+  backdrop.addEventListener('click', (event) => {
+    if (event.target === backdrop) close()
+  })
+  document.addEventListener('keydown', handleKeydown)
+  window.addEventListener('asaar:session-invalidated', close, { once: true })
+  document.body.append(backdrop)
+}
+
+function invoiceHistoryChangeEvents(
+  before: InvoiceHistoryDetail,
+  after: InvoiceHistoryDetail,
+  formatAmount: (value: number) => string,
+): string[] {
+  const changes: string[] = []
+  const afterItems = new Map(after.items.map((item) => [item.productId, item]))
+  const beforeIds = new Set(before.items.map((item) => item.productId))
+  for (const previous of before.items) {
+    const current = afterItems.get(previous.productId)
+    if (!current) {
+      changes.push(`حذف الصنف «${previous.name}» — الكمية ${previous.quantity}، سعر الوحدة ${formatAmount(previous.price)}.`)
+      continue
+    }
+    if (previous.name !== current.name) changes.push(`تغيير اسم الصنف من «${previous.name}» إلى «${current.name}».`)
+    if (previous.quantity !== current.quantity) changes.push(`تغيير كمية «${current.name}» من ${previous.quantity} إلى ${current.quantity}.`)
+    if (previous.price !== current.price) changes.push(`تغيير سعر «${current.name}» من ${formatAmount(previous.price)} إلى ${formatAmount(current.price)}.`)
+  }
+  for (const item of after.items) {
+    if (!beforeIds.has(item.productId)) {
+      changes.push(`إضافة الصنف «${item.name}» — الكمية ${item.quantity}، سعر الوحدة ${formatAmount(item.price)}.`)
+    }
+  }
+  const compareField = (label: string, oldValue: string, newValue: string) => {
+    if (oldValue !== newValue) changes.push(`تغيير ${label} من «${oldValue || 'غير محدد'}» إلى «${newValue || 'غير محدد'}».`)
+  }
+  compareField('اسم الزبون', before.customerName, after.customerName)
+  compareField('هاتف الزبون', before.customerPhone, after.customerPhone)
+  compareField('منظّم الفاتورة', before.organizerName, after.organizerName)
+  if (JSON.stringify(before.discount) !== JSON.stringify(after.discount)) {
+    const describeDiscount = (discount: InvoiceHistoryDetail['discount']) => {
+      if (!discount) return 'بدون خصم'
+      const value = discount.mode === 'percentage' ? `${discount.value}%` : formatAmount(discount.value)
+      return `${value} (قيمة الخصم ${formatAmount(discount.amount)}${discount.printOnInvoice ? '، ظاهر على الفاتورة' : '، غير ظاهر على الفاتورة'})`
+    }
+    changes.push(`تغيير الخصم من «${describeDiscount(before.discount)}» إلى «${describeDiscount(after.discount)}».`)
+  }
+  if (before.outputFormat !== after.outputFormat) {
+    const formatName = (format: InvoiceHistoryDetail['outputFormat']) => ({
+      image: 'صورة PNG',
+      'image-high': 'صورة فائقة الجودة',
+      excel: 'ملف Excel',
+    })[format]
+    changes.push(`تغيير صيغة التصدير من «${formatName(before.outputFormat)}» إلى «${formatName(after.outputFormat)}».`)
+  }
+  if (before.invoiceTotal !== after.invoiceTotal) {
+    changes.push(`تغيير مجموع الأصناف من ${formatAmount(before.invoiceTotal)} إلى ${formatAmount(after.invoiceTotal)}.`)
+  }
+  if (before.finalTotal !== after.finalTotal) {
+    changes.push(`تغيير الإجمالي النهائي من ${formatAmount(before.finalTotal)} إلى ${formatAmount(after.finalTotal)}.`)
+  }
+  return changes
+}
+
+function invoiceHistoryChangeRecords(revision: number, descriptions: string[]): InvoiceHistoryChange[] {
+  return descriptions.map((description, operationIndex) => ({
+    sequence: `${String(revision).padStart(16, '0')}-${String(99_999_999 - operationIndex).padStart(8, '0')}`,
+    revision,
+    operationIndex,
+    description,
+  }))
+}
+
+async function openInvoiceHistoryChangeLog(ownerId: string, detail: InvoiceHistoryDetail) {
+  const sessionId = authSessionId
+  const pageSize = 10
+  const backdrop = document.createElement('div')
+  backdrop.className = 'invoice-history-change-log-backdrop'
+  backdrop.innerHTML = `
+    <section class="invoice-history-change-log-dialog" role="dialog" aria-modal="true" aria-labelledby="invoice-history-change-log-title">
+      <header class="invoice-history-detail-header">
+        <div><h3 id="invoice-history-change-log-title">سجل تغييرات الفاتورة</h3><p>فاتورة <bdi dir="ltr">${escapeHtml(detail.number)}</bdi></p></div>
+        <button type="button" class="invoice-history-change-log-close" aria-label="إغلاق">${svg('close')}</button>
+      </header>
+      <div class="invoice-history-change-log-notice" role="status" aria-live="polite"></div>
+      <div class="invoice-history-change-log-list" aria-live="polite"><p class="empty-copy">جارٍ تحميل التغييرات...</p></div>
+      <button type="button" class="secondary-button invoice-history-change-log-more" hidden>عرض المزيد</button>
+    </section>
+  `
+  const close = () => {
+    document.removeEventListener('keydown', handleKeydown)
+    window.removeEventListener('asaar:session-invalidated', close)
+    backdrop.remove()
+  }
+  const handleKeydown = (event: KeyboardEvent) => {
+    if (event.key === 'Escape') close()
+  }
+  backdrop.querySelector<HTMLButtonElement>('.invoice-history-change-log-close')!.addEventListener('click', close)
+  backdrop.addEventListener('click', (event) => {
+    if (event.target === backdrop) close()
+  })
+  document.addEventListener('keydown', handleKeydown)
+  window.addEventListener('asaar:session-invalidated', close, { once: true })
+  document.body.append(backdrop)
+  const changesContainer = backdrop.querySelector<HTMLElement>('.invoice-history-change-log-list')!
+  const notice = backdrop.querySelector<HTMLElement>('.invoice-history-change-log-notice')!
+  const moreButton = backdrop.querySelector<HTMLButtonElement>('.invoice-history-change-log-more')!
+  const changes: InvoiceHistoryChange[] = []
+  const seenSequences = new Set<string>()
+  const seenLegacyRevisions = new Set<number>()
+  const changeLogStartRevision = detail.changeLogStartRevision || 0
+  let visibleLimit = pageSize
+  let changeCursor: QueryDocumentSnapshot | null = null
+  let remoteChangeHasMore = changeLogStartRevision > 0
+  let localChangeCursor: string | null = null
+  let localChangeHasMore = changeLogStartRevision > 0
+  let useLocalChanges = !navigator.onLine
+  let legacyStarted = changeLogStartRevision === 0
+  let legacyBeforeRevision = changeLogStartRevision || detail.revision
+  const legacyStartRevision = legacyBeforeRevision
+  let legacyNewerDetail: InvoiceHistoryDetail | null = legacyStarted ? detail : null
+  let legacyCursor: QueryDocumentSnapshot | null = null
+  let remoteLegacyHasMore = legacyBeforeRevision > 1
+  let localLegacyHasMore = legacyBeforeRevision > 1
+  let useLocalLegacy = !navigator.onLine
+  let localLegacyBeforeRevision = legacyBeforeRevision
+  let loading = false
+  const isCurrentDialog = () => backdrop.isConnected
+    && currentUser !== null
+    && dataUserId === ownerId
+    && authSessionId === sessionId
+  const formatAmount = (value: number) => detail.currency === 'syp' ? `${syp(value)} ل.س` : `${money(value)} $`
+  const hasMore = () => changes.length > visibleLimit
+    || (!legacyStarted && (useLocalChanges ? localChangeHasMore : remoteChangeHasMore))
+    || (legacyStarted && (useLocalLegacy ? localLegacyHasMore : remoteLegacyHasMore))
+  const appendChange = (change: InvoiceHistoryChange) => {
+    if (seenSequences.has(change.sequence)) return
+    seenSequences.add(change.sequence)
+    changes.push(change)
+  }
+  const appendLegacyRevision = (revision: InvoiceHistoryDetail) => {
+    if (seenLegacyRevisions.has(revision.revision)) return
+    seenLegacyRevisions.add(revision.revision)
+    if (!legacyNewerDetail) {
+      legacyNewerDetail = revision
+    } else {
+      const descriptions = invoiceHistoryChangeEvents(revision, legacyNewerDetail, formatAmount)
+      invoiceHistoryChangeRecords(legacyNewerDetail.revision, descriptions).forEach(appendChange)
+      legacyNewerDetail = revision
+    }
+    legacyBeforeRevision = revision.revision
+    localLegacyBeforeRevision = revision.revision
+  }
+  const renderChanges = () => {
+    changesContainer.innerHTML = changes.length
+      ? changes.slice(0, visibleLimit).map((change) => `
+        <article class="invoice-history-change-operation">
+          <h4>التعديل رقم ${Math.max(1, change.revision - 1)}</h4>
+          <p>${escapeHtml(change.description)}</p>
+        </article>
+      `).join('')
+      : `<p class="empty-copy">${loading ? 'جارٍ تحميل التغييرات...' : 'لا توجد تغييرات محفوظة لهذه الفاتورة.'}</p>`
+    moreButton.hidden = loading || !hasMore()
+  }
+  const loadMore = async () => {
+    if (loading || !isCurrentDialog()) return
+    loading = true
+    moreButton.disabled = true
+    renderChanges()
+    try {
+      while (changes.length < visibleLimit && isCurrentDialog()) {
+        if (!legacyStarted) {
+          if (!useLocalChanges && navigator.onLine && remoteChangeHasMore) {
+            try {
+              const changesPath = collection(db, 'users', ownerId, 'invoices', detail.id, 'changes')
+              const pageQuery = changeCursor
+                ? query(changesPath, orderBy('sequence', 'desc'), startAfter(changeCursor), limit(pageSize))
+                : query(changesPath, orderBy('sequence', 'desc'), limit(pageSize))
+              const snapshot = await getDocsFromServer(pageQuery)
+              if (!isCurrentDialog()) return
+              remoteChangeHasMore = snapshot.size === pageSize
+              if (snapshot.docs.length) changeCursor = snapshot.docs[snapshot.docs.length - 1]
+              const pageChanges: InvoiceHistoryChange[] = []
+              for (const item of snapshot.docs) {
+                const change = parseInvoiceHistoryChange(item.id, item.data())
+                if (change) {
+                  pageChanges.push(change)
+                  appendChange(change)
+                } else {
+                  console.error(`Invalid invoice history change document: ${item.id}`)
+                }
+              }
+              await saveInvoiceHistoryChanges(ownerId, detail.id, pageChanges).catch((error: unknown) => {
+                console.error('Failed to cache invoice history changes:', error)
+              })
+            } catch (error) {
+              console.error('Failed to load invoice history changes from the server:', error)
+              useLocalChanges = true
+              remoteChangeHasMore = false
+              localChangeHasMore = true
+              notice.textContent = 'تعذر الاتصال بالخادم؛ يجري عرض سجل التغييرات المحفوظ على هذا الجهاز.'
+            }
+          }
+          if (useLocalChanges && localChangeHasMore) {
+            const page = await getInvoiceHistoryChangePage(ownerId, detail.id, localChangeCursor, pageSize)
+            if (!isCurrentDialog()) return
+            localChangeCursor = page.nextCursor
+            localChangeHasMore = page.hasMore
+            page.changes.forEach(appendChange)
+          }
+          if (changes.length >= visibleLimit) break
+          if (useLocalChanges ? !localChangeHasMore : !remoteChangeHasMore) {
+            legacyStarted = true
+            continue
+          }
+          continue
+        }
+        if (!useLocalLegacy && navigator.onLine && remoteLegacyHasMore) {
+          try {
+            const revisionsPath = collection(db, 'users', ownerId, 'invoices', detail.id, 'revisions')
+            const pageQuery = legacyCursor
+              ? query(revisionsPath, where('revision', '<', legacyStartRevision), orderBy('revision', 'desc'), startAfter(legacyCursor), limit(1))
+              : query(revisionsPath, where('revision', '<', legacyStartRevision), orderBy('revision', 'desc'), limit(1))
+            const snapshot = await getDocsFromServer(pageQuery)
+            if (!isCurrentDialog()) return
+            remoteLegacyHasMore = snapshot.size === 1
+            if (snapshot.docs.length) {
+              legacyCursor = snapshot.docs[0]
+              const revision = parseInvoiceHistoryDetail(legacyCursor.id, legacyCursor.data())
+              if (revision) {
+                appendLegacyRevision(revision)
+                try {
+                  await saveInvoiceHistoryRevision(ownerId, revision)
+                } catch (error) {
+                  console.error('Failed to cache a legacy invoice snapshot:', error)
+                }
+              } else {
+                console.error(`Invalid invoice revision document: ${legacyCursor.id}`)
+              }
+            }
+          } catch (error) {
+            console.error('Failed to load legacy invoice changes from the server:', error)
+            useLocalLegacy = true
+            remoteLegacyHasMore = false
+            localLegacyHasMore = true
+            notice.textContent = 'تعذر الاتصال بالخادم؛ يجري عرض سجل التغييرات المحفوظ على هذا الجهاز.'
+          }
+        }
+        if (useLocalLegacy && localLegacyHasMore) {
+          const page = await getInvoiceHistoryRevisionPage(ownerId, detail.id, localLegacyBeforeRevision, 1)
+          if (!isCurrentDialog()) return
+          if (!page.revisions.length) {
+            localLegacyHasMore = false
+            break
+          }
+          if (page.nextCursor !== null) localLegacyBeforeRevision = page.nextCursor
+          appendLegacyRevision(page.revisions[0])
+          localLegacyHasMore = page.hasMore
+        }
+        if (useLocalLegacy ? !localLegacyHasMore : !remoteLegacyHasMore) break
+      }
+      if (!isCurrentDialog()) return
+    } catch (error) {
+      console.error('Failed to load invoice history changes:', error)
+      notice.textContent = error instanceof Error ? error.message : 'تعذر تحميل سجل التغييرات.'
+      remoteChangeHasMore = false
+      localChangeHasMore = false
+      remoteLegacyHasMore = false
+      localLegacyHasMore = false
+      legacyStarted = true
+    } finally {
+      loading = false
+      if (isCurrentDialog()) {
+        renderChanges()
+        moreButton.disabled = false
+      }
+    }
+  }
+  moreButton.addEventListener('click', () => {
+    visibleLimit += pageSize
+    void loadMore()
+  })
+  renderChanges()
+  void loadMore()
+}
+
 function renderBackupSettings(content: HTMLElement) {
   const user = currentUser
   if (!user) return
@@ -2555,6 +3932,7 @@ function renderInvoiceModal() {
   }
   const element = modal(`
     <button class="modal-close invoice-close" aria-label="إغلاق">${svg('close')}</button>
+    <button class="invoice-history-open" type="button" aria-label="سجل الفواتير" title="سجل الفواتير">${historySvg}</button>
     <div class="invoice-modal">
       <h2>حساب فاتورة</h2>
       <div class="invoice-tabs" role="tablist" aria-label="نوع السعر">
@@ -2582,8 +3960,10 @@ function renderInvoiceModal() {
   const exportUsdButton = element.querySelector<HTMLButtonElement>('#export-invoice-usd')!
   const exportSypButton = element.querySelector<HTMLButtonElement>('#export-invoice-syp')!
   const closeButton = element.querySelector<HTMLButtonElement>('.invoice-close')!
+  const historyButton = element.querySelector<HTMLButtonElement>('.invoice-history-open')!
 
   closeButton.addEventListener('click', () => element.remove())
+  historyButton.addEventListener('click', () => openInvoiceHistoryDialog(historyButton))
   const unitPrice = (product: Product) => {
     const override = priceOverrides.get(product.id)?.[activeType]
     if (override && Number.isFinite(override.usd) && override.usd > 0) return override.usd
@@ -3203,7 +4583,7 @@ function openInvoiceExportPreview(
       sourceContent?.removeAttribute('inert')
       previewUrls.forEach((url) => URL.revokeObjectURL(url))
       if (!confirmed && sourceDialog.isConnected) {
-        sourceDialog.querySelector<HTMLButtonElement>('.invoice-customer-export-confirm')?.focus()
+        sourceDialog.querySelector<HTMLButtonElement>('.invoice-customer-export-confirm, .invoice-history-detail-export')?.focus()
       }
       resolve(confirmed)
     }
@@ -3234,18 +4614,23 @@ async function exportInvoiceToExcel(
   discount: InvoiceDiscount | null,
   currency: 'usd' | 'syp',
   getInvoiceNumber: () => Promise<string>,
+  preparedRows?: InvoiceExportRow[],
+  invoiceNumberOverride?: string,
+  createdAtOverride?: string,
+  historyPending = false,
+  isCurrentOwner: () => boolean = () => true,
 ) {
   if (!quantities.size) {
     showToast('اختر صنفًا واحدًا على الأقل.')
     return
   }
-  if (currency === 'syp' && (!settings.syriaEnabled || settings.exchangeRate <= 0)) {
+  if (!preparedRows && currency === 'syp' && (!settings.syriaEnabled || settings.exchangeRate <= 0)) {
     showToast('فعّل الليرة وأدخل سعر الصرف من الإعدادات أولًا.')
     return
   }
   button.disabled = true
   try {
-    const rows = getInvoiceExportRows(invoiceType, quantities, priceOverrides, currency)
+    const rows = preparedRows ?? getInvoiceExportRows(invoiceType, quantities, priceOverrides, currency)
     if (!rows.length) {
       showToast('لا توجد أصناف صالحة للتصدير.')
       return
@@ -3254,7 +4639,7 @@ async function exportInvoiceToExcel(
     const discountAmount = discount?.amount || 0
     const finalTotal = invoiceTotal - discountAmount
     const printDiscount = Boolean(discount?.amount && discount.printOnInvoice)
-    const invoiceNumber = await getInvoiceNumber()
+    const invoiceNumber = invoiceNumberOverride ?? await getInvoiceNumber()
     const ExcelJS = await import('exceljs')
     const workbook = new ExcelJS.Workbook()
     const worksheet = workbook.addWorksheet('فاتورة', {
@@ -3268,7 +4653,8 @@ async function exportInvoiceToExcel(
       { key: 'price', width: 14 },
       { key: 'total', width: 14 },
     ]
-    const nowUtcPlusThree = new Date(Date.now() + (3 * 60 * 60 * 1000))
+    const createdAt = createdAtOverride ?? new Date().toISOString()
+    const nowUtcPlusThree = new Date(Date.parse(createdAt) + (3 * 60 * 60 * 1000))
     const isoUtcPlusThree = nowUtcPlusThree.toISOString()
     const dateValue = isoUtcPlusThree.slice(0, 10).replaceAll('-', '/')
     const timeValue = isoUtcPlusThree.slice(11, 16)
@@ -3352,6 +4738,7 @@ async function exportInvoiceToExcel(
     worksheet.getColumn('price').numFmt = currency === 'syp' ? '"ل.س" #,##0' : '$#,##0.00'
     worksheet.getColumn('total').numFmt = currency === 'syp' ? '"ل.س" #,##0' : '$#,##0.00'
     const buffer = await workbook.xlsx.writeBuffer()
+    if (!isCurrentOwner()) return
     const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
@@ -3361,7 +4748,9 @@ async function exportInvoiceToExcel(
     link.click()
     link.remove()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    showToast('تم تصدير الفاتورة بنجاح.')
+    showToast(historyPending
+      ? 'تم تصدير الفاتورة وحفظ سجلها على هذا الجهاز بانتظار المزامنة.'
+      : 'تم تصدير الفاتورة بنجاح.')
   } catch (error) {
     console.error('Failed to export invoice:', error)
     showToast('تعذر تصدير الفاتورة. حاول مجددًا.')
@@ -3384,19 +4773,25 @@ async function previewAndExportInvoice(
   outputFormat: 'image' | 'image-high' | 'excel',
   exportDialog: HTMLElement,
   closeExportDialog: () => void,
+  archivedInvoice?: InvoiceHistoryDetail,
 ) {
   if (!quantities.size) {
     showToast('اختر صنفًا واحدًا على الأقل.')
     return
   }
-  if (currency === 'syp' && (!settings.syriaEnabled || settings.exchangeRate <= 0)) {
+  if (!archivedInvoice && currency === 'syp' && (!settings.syriaEnabled || settings.exchangeRate <= 0)) {
     showToast('فعّل الليرة وأدخل سعر الصرف من الإعدادات أولًا.')
     return
   }
   button.disabled = true
+  const ownerId = dataUserId
+  const sessionId = authSessionId
+  const isCurrentOwner = () => Boolean(currentUser) && dataUserId === ownerId && authSessionId === sessionId
   try {
     const imageScale = outputFormat === 'image-high' ? 2 : 1
-    const rows = getInvoiceExportRows(invoiceType, quantities, priceOverrides, currency)
+    const rows = archivedInvoice
+      ? invoiceHistoryExportRows(archivedInvoice)
+      : getInvoiceExportRows(invoiceType, quantities, priceOverrides, currency)
     if (!rows.length) {
       showToast('لا توجد أصناف صالحة للتصدير.')
       return
@@ -3405,7 +4800,8 @@ async function previewAndExportInvoice(
     const discountAmount = discount?.amount || 0
     const finalTotal = invoiceTotal - discountAmount
     const printDiscount = Boolean(discount?.amount && discount.printOnInvoice)
-    const invoiceNumber = await getInvoiceNumber()
+    const invoiceNumber = archivedInvoice?.number ?? await getInvoiceNumber()
+    if (!isCurrentOwner()) return
     const productsPerImage = 20
     const pageCount = Math.ceil(rows.length / productsPerImage)
     const width = 1200
@@ -3414,7 +4810,8 @@ async function previewAndExportInvoice(
     const columnEdges = [margin, 280, 520, 660, 1104, rightEdge]
     const tableTop = 218
     const headerHeight = 62
-    const nowUtcPlusThree = new Date(Date.now() + (3 * 60 * 60 * 1000))
+    const createdAt = archivedInvoice?.createdAt ?? new Date().toISOString()
+    const nowUtcPlusThree = new Date(Date.parse(createdAt) + (3 * 60 * 60 * 1000))
     const isoUtcPlusThree = nowUtcPlusThree.toISOString()
     const dateValue = isoUtcPlusThree.slice(0, 10).replaceAll('-', '/')
     const timeValue = isoUtcPlusThree.slice(11, 16)
@@ -3433,6 +4830,7 @@ async function previewAndExportInvoice(
       document.fonts.load('700 22px Cairo', 'فاتورة'),
     ])
     if (!regularCairoFaces.length || !boldCairoFaces.length) throw new Error('Bundled Cairo font could not be loaded')
+    if (!isCurrentOwner()) return
     const invoiceCanvasFont = 'Cairo, Arial, sans-serif'
     const measureCanvas = document.createElement('canvas')
     const measureContext = measureCanvas.getContext('2d')
@@ -3678,8 +5076,40 @@ async function previewAndExportInvoice(
       })
       invoicePages.push(blob)
     }
+    if (!isCurrentOwner()) return
     const confirmed = await openInvoiceExportPreview(invoicePages, outputFormat, exportDialog)
-    if (!confirmed) return
+    if (!confirmed || !isCurrentOwner()) return
+    let historyPending = false
+    if (!archivedInvoice) {
+      if (!ownerId || dataUserId !== ownerId || !currentUser) return
+      const detail: InvoiceHistoryDetail = {
+        id: doc(invoicesPath(ownerId)).id,
+        number: invoiceNumber,
+        invoiceType,
+        currency,
+        createdAt,
+        customerName,
+        customerPhone,
+        organizerName,
+        invoiceTotal,
+        finalTotal,
+        itemCount: rows.length,
+        totalPieces,
+        revision: 1,
+        syncStatus: 'pending',
+        changeLogStartRevision: 0,
+        discount,
+        outputFormat,
+        items: rows.map((row) => ({
+          productId: row.product.id,
+          name: row.product.name,
+          quantity: row.quantity,
+          price: row.price,
+        })),
+      }
+      historyPending = !(await saveInvoiceHistoryRecord(ownerId, detail))
+    }
+    if (!isCurrentOwner()) return
     closeExportDialog()
     if (outputFormat === 'excel') {
       await exportInvoiceToExcel(
@@ -3693,10 +5123,16 @@ async function previewAndExportInvoice(
         discount,
         currency,
         getInvoiceNumber,
+        rows,
+        invoiceNumber,
+        createdAt,
+        historyPending,
+        isCurrentOwner,
       )
       return
     }
     for (let pageIndex = 0; pageIndex < invoicePages.length; pageIndex += 1) {
+      if (!isCurrentOwner()) return
       const url = URL.createObjectURL(invoicePages[pageIndex])
       const link = document.createElement('a')
       link.href = url
@@ -3710,10 +5146,17 @@ async function previewAndExportInvoice(
         await new Promise((resolve) => window.setTimeout(resolve, 250))
       }
     }
-    showToast(`تم تصدير ${invoicePages.length} صورة للفاتورة بنجاح.`)
+    showToast(historyPending
+      ? `تم تصدير ${invoicePages.length} صورة وحفظ سجل الفاتورة على هذا الجهاز بانتظار المزامنة.`
+      : `تم تصدير ${invoicePages.length} صورة للفاتورة بنجاح.`)
   } catch (error) {
     console.error('Failed to prepare invoice export:', error)
-    showToast('تعذر تجهيز الفاتورة للتصدير. حاول مجددًا.')
+    const errorMessage = error instanceof Error ? error.message : ''
+    showToast(errorMessage.startsWith('تعذر') || errorMessage.startsWith('تم تعديل هذه الفاتورة')
+      ? errorMessage
+      : errorMessage === offlineReadOnlyMessage
+        ? 'يلزم الاتصال بالخادم لتعديل الفاتورة؛ أعد المحاولة عند عودة الاتصال.'
+        : 'تعذر تجهيز الفاتورة للتصدير. حاول مجددًا.')
   } finally {
     button.disabled = false
   }
