@@ -2504,7 +2504,7 @@ function renderInvoiceHistoryList(content: HTMLElement): () => void {
         </span>
         <span class="invoice-history-card-customer">${escapeHtml(summary.customerName || 'بدون اسم زبون')}</span>
         <span class="invoice-history-card-meta">
-          <span>${summary.invoiceType === 'retail' ? 'مفرق' : 'جملة'} · ${summary.itemCount} أصناف · ${summary.totalPieces} قطعة${summary.revision > 1 ? ` · ${summary.revision - 1} تعديلات` : ''}</span>
+          <span>${summary.invoiceType === 'retail' ? 'مفرق' : 'جملة'} · ${summary.itemCount} أصناف · ${summary.totalPieces} قطعة</span>
           <strong>${formatAmount(summary.finalTotal, summary.currency)}</strong>
         </span>
         <span class="invoice-history-sync ${summary.syncStatus === 'synced' ? 'is-synced' : 'is-pending'}">${summary.syncStatus === 'synced' ? 'متزامنة' : 'محفوظة دون اتصال'}</span>

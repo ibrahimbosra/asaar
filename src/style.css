@@ -762,8 +762,8 @@ body.dark-mode .percentage-input-unit, body.dark-mode .percentage-label-unit { c
 .invoice-history-card.is-offline:hover { border-color: #d8b866; background: #fff6e2; }
 .invoice-history-card-heading, .invoice-history-card-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .invoice-history-card-heading strong { color: var(--teal); font-size: 13px; }
-.invoice-history-card-heading time, .invoice-history-card-customer, .invoice-history-card-meta span { color: var(--muted); font-size: 11px; }
-.invoice-history-card-customer { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.invoice-history-card-heading time, .invoice-history-card-meta span { color: var(--muted); font-size: 11px; }
+.invoice-history-card-customer { overflow: hidden; color: var(--teal-dark); font-size: 12px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 .invoice-history-card-meta strong { color: var(--ink); font-size: 12px; }
 .invoice-history-sync { justify-self: start; border-radius: 20px; padding: 2px 7px; font-size: 10px; }
 .invoice-history-card-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 3px; }
@@ -1055,6 +1055,7 @@ body.dark-mode .invoice-history-card.is-online { border-color: #376e5a; backgrou
 body.dark-mode .invoice-history-card.is-offline { border-color: #75623a; background: #302b20; }
 body.dark-mode .invoice-history-card.is-online:hover { border-color: #4c997a; background: #203a32; }
 body.dark-mode .invoice-history-card.is-offline:hover { border-color: #9a8047; background: #3a3323; }
+body.dark-mode .invoice-history-card-customer { color: #7de0d3; }
 body.dark-mode .invoice-history-type-tabs { background: #111b24; }
 body.dark-mode .invoice-history-type-tabs button.active { background: #253441; color: #7de0d3; }
 body.dark-mode .invoice-history-card-meta strong { color: #e6edf3; }
