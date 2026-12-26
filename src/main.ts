@@ -177,23 +177,22 @@ function isAutoBackupDue(preference: AutoBackupPreference, now = Date.now()) {
   return !next || now >= next.getTime()
 }
 
-async function getNextInvoiceNumber(ownerId: string): Promise<string> {
+async function getExpectedInvoiceNumber(ownerId: string): Promise<string> {
   if (!ownerId) throw new Error('Invoice owner is unavailable')
-  if (isFirestoreReadOnly()) return allocateOfflineInvoiceNumber(ownerId)
+  if (isFirestoreReadOnly()) {
+    const state = loadOfflineInvoiceState(ownerId)
+    if (state.nextNumber > state.rangeEnd) throw new Error(offlineInvoiceRangeRequiredMessage)
+    return `OFF-${String(state.nextNumber).padStart(5, '0')}`
+  }
   requireFirestoreWriteAccess()
-  const ownerRef = doc(db, 'users', ownerId)
-  const nextNumber = await runTransaction(db, async (transaction) => {
-    const snapshot = await transaction.get(ownerRef)
-    const currentNumber = snapshot.get('invoiceCounter') ?? 0
-    if (typeof currentNumber !== 'number' || !Number.isSafeInteger(currentNumber) || currentNumber < 0) {
-      throw new Error('Invoice counter is invalid')
-    }
-    const next = currentNumber + 1
-    if (!Number.isSafeInteger(next)) throw new Error('Invoice counter has reached its limit')
-    transaction.set(ownerRef, { invoiceCounter: next }, { merge: true })
-    return next
-  })
-  return String(nextNumber).padStart(7, '0')
+  const snapshot = await getDocFromServer(doc(db, 'users', ownerId))
+  const currentNumber = snapshot.exists() ? snapshot.get('invoiceCounter') ?? 0 : 0
+  if (typeof currentNumber !== 'number' || !Number.isSafeInteger(currentNumber) || currentNumber < 0) {
+    throw new Error('Invoice counter is invalid')
+  }
+  const expectedNumber = currentNumber + 1
+  if (!Number.isSafeInteger(expectedNumber)) throw new Error('Invoice counter has reached its limit')
+  return String(expectedNumber).padStart(7, '0')
 }
 
 function escapeHtml(value: string) { return value.replace(/[&<>'"]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[character] || character)) }
@@ -321,10 +320,10 @@ function invoiceHistorySummary(detail: InvoiceHistoryDetail): InvoiceHistorySumm
 function parseInvoiceHistoryDetail(id: string, value: unknown): InvoiceHistoryDetail | null {
   const summary = parseInvoiceHistorySummary(id, value)
   if (!summary || !isRecord(value)
+    || (value.customerAddress !== undefined && typeof value.customerAddress !== 'string')
     || typeof value.customerPhone !== 'string'
     || typeof value.organizerName !== 'string'
     || !Array.isArray(value.items)
-    || (value.outputFormat !== 'image' && value.outputFormat !== 'image-high' && value.outputFormat !== 'excel')
     || (value.changeLogStartRevision !== undefined
       && (typeof value.changeLogStartRevision !== 'number'
         || !Number.isSafeInteger(value.changeLogStartRevision)
@@ -355,16 +354,16 @@ function parseInvoiceHistoryDetail(id: string, value: unknown): InvoiceHistoryDe
       mode: value.discount.mode,
       value: value.discount.value,
       amount: value.discount.amount,
-      printOnInvoice: value.discount.printOnInvoice,
+      printOnInvoice: true,
     }
   }
   return {
     ...summary,
+    customerAddress: typeof value.customerAddress === 'string' ? value.customerAddress : '',
     customerPhone: value.customerPhone,
     organizerName: value.organizerName,
     discount,
     items,
-    outputFormat: value.outputFormat,
     changeLogStartRevision: typeof value.changeLogStartRevision === 'number' ? value.changeLogStartRevision : 0,
   }
 }
@@ -378,12 +377,15 @@ function parseInvoiceHistoryChange(sequence: string, value: unknown): InvoiceHis
     || !Number.isSafeInteger(value.operationIndex)
     || value.operationIndex < 0
     || typeof value.description !== 'string'
-    || !value.description.trim()) return null
+    || !value.description.trim()
+    || (value.changedAt !== undefined
+      && (typeof value.changedAt !== 'string' || !Number.isFinite(Date.parse(value.changedAt))))) return null
   return {
     sequence,
     revision: value.revision,
     operationIndex: value.operationIndex,
     description: value.description,
+    ...(typeof value.changedAt === 'string' ? { changedAt: value.changedAt } : {}),
   }
 }
 const invoiceSummariesPath = (ownerId: string) => collection(db, 'users', ownerId, 'invoiceSummaries')
@@ -439,6 +441,51 @@ async function saveInvoiceHistoryRecord(ownerId: string, detail: InvoiceHistoryD
   } catch (error) {
     console.error('Failed to sync invoice history:', error)
     return false
+  }
+}
+async function saveNewInvoiceHistoryRecord(
+  ownerId: string,
+  draft: Omit<InvoiceHistoryDetail, 'number' | 'syncStatus'>,
+): Promise<{ detail: InvoiceHistoryDetail; synced: boolean; cached: boolean }> {
+  if (!ownerId) throw new Error('Invoice owner is unavailable')
+  if (isFirestoreReadOnly()) {
+    const detail: InvoiceHistoryDetail = {
+      ...draft,
+      number: allocateOfflineInvoiceNumber(ownerId),
+      syncStatus: 'pending',
+    }
+    await saveInvoiceHistory(ownerId, invoiceHistorySummary(detail), detail)
+    return { detail, synced: false, cached: true }
+  }
+  requireFirestoreWriteAccess()
+  const ownerRef = doc(db, 'users', ownerId)
+  let detail: InvoiceHistoryDetail | null = null
+  await runTransaction(db, async (transaction) => {
+    requireFirestoreWriteAccess()
+    const snapshot = await transaction.get(ownerRef)
+    const currentNumber = snapshot.exists() ? snapshot.get('invoiceCounter') ?? 0 : 0
+    if (typeof currentNumber !== 'number' || !Number.isSafeInteger(currentNumber) || currentNumber < 0) {
+      throw new Error('Invoice counter is invalid')
+    }
+    const nextNumber = currentNumber + 1
+    if (!Number.isSafeInteger(nextNumber)) throw new Error('Invoice counter has reached its limit')
+    const assignedDetail: InvoiceHistoryDetail = {
+      ...draft,
+      number: String(nextNumber).padStart(7, '0'),
+      syncStatus: 'synced',
+    }
+    transaction.set(ownerRef, { invoiceCounter: nextNumber }, { merge: true })
+    transaction.set(doc(db, 'users', ownerId, 'invoiceSummaries', assignedDetail.id), invoiceHistorySummary(assignedDetail))
+    transaction.set(doc(db, 'users', ownerId, 'invoices', assignedDetail.id), assignedDetail)
+    detail = assignedDetail
+  })
+  if (!detail) throw new Error('تعذر تثبيت رقم الفاتورة.')
+  try {
+    await saveInvoiceHistory(ownerId, invoiceHistorySummary(detail), detail)
+    return { detail, synced: true, cached: true }
+  } catch (error) {
+    console.error('Invoice was saved remotely, but its local cache could not be updated:', error)
+    return { detail, synced: true, cached: false }
   }
 }
 async function saveInvoiceHistoryEditRecord(
@@ -1068,7 +1115,7 @@ function enableBackExitConfirmation() {
     const overlays = document.querySelectorAll<HTMLElement>('.modal-backdrop, .invoice-price-editor-backdrop, .invoice-customer-export-backdrop, .invoice-export-preview-backdrop, .image-viewer-backdrop, .invoice-history-browser-backdrop, .invoice-history-detail-backdrop, .invoice-history-editor-backdrop, .invoice-history-change-log-backdrop, .invoice-history-product-picker-backdrop')
     const overlay = overlays[overlays.length - 1]
     if (!overlay) return false
-    const closeButton = overlay.querySelector<HTMLButtonElement>('.modal-close, .invoice-price-editor-close, .invoice-price-editor-cancel, .invoice-customer-export-close, .invoice-customer-export-cancel, .invoice-export-preview-close, .invoice-export-preview-back, .image-viewer-close, .invoice-history-browser-close, .invoice-history-detail-close, .invoice-history-editor-close, .invoice-history-change-log-close, .invoice-history-product-picker-close, #cancel-delete, #cancel-category-delete, #cancel-app-exit')
+    const closeButton = overlay.querySelector<HTMLButtonElement>('.modal-close, .invoice-price-editor-close, .invoice-price-editor-cancel, .invoice-customer-export-close, .invoice-customer-export-cancel, .invoice-export-preview-close, .image-viewer-close, .invoice-history-browser-close, .invoice-history-detail-close, .invoice-history-editor-close, .invoice-history-change-log-close, .invoice-history-product-picker-close, #cancel-delete, #cancel-category-delete, #cancel-app-exit')
     if (closeButton) closeButton.click()
     else overlay.click()
     return true
@@ -2450,7 +2497,7 @@ function renderInvoiceHistoryList(content: HTMLElement): () => void {
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id))
     const visibleItems = items.slice(0, visibleLimit[activeInvoiceType])
     list.innerHTML = visibleItems.length ? visibleItems.map((summary) => `
-      <button type="button" class="invoice-history-card ${summary.syncStatus === 'synced' ? 'is-online' : 'is-offline'}" data-invoice-history-id="${escapeHtml(summary.id)}">
+      <article class="invoice-history-card ${summary.syncStatus === 'synced' ? 'is-online' : 'is-offline'}" data-invoice-history-id="${escapeHtml(summary.id)}">
         <span class="invoice-history-card-heading">
           <strong>فاتورة <bdi dir="ltr">${escapeHtml(summary.number)}</bdi></strong>
           <time datetime="${escapeHtml(summary.createdAt)}">${escapeHtml(new Date(summary.createdAt).toLocaleString('ar', { dateStyle: 'short', timeStyle: 'short' }))}</time>
@@ -2461,15 +2508,66 @@ function renderInvoiceHistoryList(content: HTMLElement): () => void {
           <strong>${formatAmount(summary.finalTotal, summary.currency)}</strong>
         </span>
         <span class="invoice-history-sync ${summary.syncStatus === 'synced' ? 'is-synced' : 'is-pending'}">${summary.syncStatus === 'synced' ? 'متزامنة' : 'محفوظة دون اتصال'}</span>
-      </button>
+        <span class="invoice-history-card-actions">
+          <button type="button" class="secondary-button invoice-history-card-preview">معاينة</button>
+          <button type="button" class="primary-button invoice-history-card-export">تصدير</button>
+        </span>
+      </article>
     `).join('') : `<p class="empty-copy">${loading ? 'جارٍ تحميل الفواتير...' : `لا توجد فواتير ${activeInvoiceType === 'retail' ? 'مفرق' : 'جملة'} محفوظة.`}</p>`
-    list.querySelectorAll<HTMLButtonElement>('[data-invoice-history-id]').forEach((card) => {
-      card.addEventListener('click', () => {
+    list.querySelectorAll<HTMLElement>('[data-invoice-history-id]').forEach((card) => {
+      card.addEventListener('click', (event) => {
+        if ((event.target as HTMLElement).closest('button')) return
         const summary = summaries.get(card.dataset.invoiceHistoryId || '')
         if (summary) void openInvoiceHistoryDetail(ownerId, summary, (updatedSummary) => {
           summaries.set(updatedSummary.id, updatedSummary)
           renderSummaries()
         })
+      })
+      card.querySelector<HTMLButtonElement>('.invoice-history-card-preview')!.addEventListener('click', (event) => {
+        const summary = summaries.get(card.dataset.invoiceHistoryId || '')
+        if (!summary) return
+        const button = event.currentTarget as HTMLButtonElement
+        void (async () => {
+          button.disabled = true
+          try {
+            const detail = await getInvoiceHistoryDetail(ownerId, summary.id)
+            if (!detail) {
+              showToast('تعذر تحميل بيانات الفاتورة للمعاينة.')
+              return
+            }
+            const quantities = new Map(invoiceHistoryExportRows(detail).map((row) => [row.product.id, row.quantity]))
+            await previewAndExportInvoice(
+              button, detail.invoiceType, quantities, new Map(), detail.customerName, detail.customerAddress, detail.customerPhone,
+              detail.organizerName, detail.discount, detail.currency, async () => detail.number,
+              content, undefined, detail, true,
+            )
+          } finally {
+            button.disabled = false
+          }
+        })()
+      })
+      card.querySelector<HTMLButtonElement>('.invoice-history-card-export')!.addEventListener('click', (event) => {
+        const summary = summaries.get(card.dataset.invoiceHistoryId || '')
+        if (!summary) return
+        const button = event.currentTarget as HTMLButtonElement
+        void (async () => {
+          button.disabled = true
+          try {
+            const detail = await getInvoiceHistoryDetail(ownerId, summary.id)
+            if (!detail) {
+              showToast('تعذر تحميل بيانات الفاتورة للتصدير.')
+              return
+            }
+            const quantities = new Map(invoiceHistoryExportRows(detail).map((row) => [row.product.id, row.quantity]))
+            await previewAndExportInvoice(
+              button, detail.invoiceType, quantities, new Map(), detail.customerName, detail.customerAddress, detail.customerPhone,
+              detail.organizerName, detail.discount, detail.currency, async () => detail.number,
+              undefined, undefined, detail, false,
+            )
+          } finally {
+            button.disabled = false
+          }
+        })()
       })
     })
     moreButton.hidden = !(items.length > visibleLimit[activeInvoiceType] || remoteHasMore || localHasMore)
@@ -2671,14 +2769,15 @@ function renderInvoiceHistoryDetail(
   backdrop.className = 'invoice-history-detail-backdrop'
   const formatAmount = (value: number) => detail.currency === 'syp' ? `${syp(value)} ل.س` : `${money(value)} $`
   const discountSummary = detail.discount
-    ? `<p class="invoice-history-detail-discount">${detail.discount.mode === 'percentage' ? `خصم ${detail.discount.value}%` : 'خصم'}: ${formatAmount(detail.discount.amount)}</p>`
+    ? `<div class="invoice-export-discount-card"><span>${detail.discount.mode === 'percentage' ? `قيمة الخصم (${detail.discount.value}%)` : 'قيمة الخصم'}</span><strong>${formatAmount(detail.discount.amount)}</strong></div>
+       <div class="invoice-export-final-card"><span>الإجمالي بعد الخصم</span><strong>${formatAmount(detail.finalTotal)}</strong></div>`
     : ''
   backdrop.innerHTML = `
     <section class="invoice-history-detail-dialog" role="dialog" aria-modal="true" aria-labelledby="invoice-history-detail-title">
       <header class="invoice-history-detail-header">
         <div>
           <h3 id="invoice-history-detail-title">فاتورة <bdi dir="ltr">${escapeHtml(detail.number)}</bdi></h3>
-          <p>${escapeHtml(new Date(detail.createdAt).toLocaleString('ar', { dateStyle: 'medium', timeStyle: 'short' }))} · ${detail.invoiceType === 'retail' ? 'مفرق' : 'جملة'}${detail.revision > 1 ? ` · ${detail.revision - 1} تعديلات` : ''}</p>
+          <p>${escapeHtml(new Date(detail.createdAt).toLocaleString('ar', { dateStyle: 'medium', timeStyle: 'short' }))} · ${detail.invoiceType === 'retail' ? 'مفرق' : 'جملة'}</p>
         </div>
         ${detail.revision > 1 ? `<button type="button" class="invoice-history-detail-changes" aria-label="سجل التغييرات" title="سجل التغييرات">${historySvg}</button>` : ''}
         <button type="button" class="invoice-history-detail-close" aria-label="إغلاق">${svg('close')}</button>
@@ -2686,6 +2785,7 @@ function renderInvoiceHistoryDetail(
       <div class="invoice-history-detail-body">
         <dl class="invoice-history-detail-customer">
           <div><dt>الزبون</dt><dd>${escapeHtml(detail.customerName || 'غير محدد')}</dd></div>
+          ${detail.customerAddress ? `<div><dt>العنوان</dt><dd>${escapeHtml(detail.customerAddress)}</dd></div>` : ''}
           ${detail.customerPhone ? `<div><dt>الهاتف</dt><dd dir="ltr">${escapeHtml(detail.customerPhone)}</dd></div>` : ''}
           ${detail.organizerName ? `<div><dt>منظّم الفاتورة</dt><dd>${escapeHtml(detail.organizerName)}</dd></div>` : ''}
         </dl>
@@ -2693,19 +2793,19 @@ function renderInvoiceHistoryDetail(
           <div class="invoice-history-detail-item invoice-history-detail-item-header"><span>الصنف</span><span>الكمية</span><span>السعر</span><span>الإجمالي</span></div>
           ${detail.items.map((item) => `<div class="invoice-history-detail-item"><span>${escapeHtml(item.name)}</span><span>${item.quantity}</span><span>${formatAmount(item.price)}</span><strong>${formatAmount(item.price * item.quantity)}</strong></div>`).join('')}
         </div>
-        ${discountSummary}
-        <p class="invoice-history-detail-total">الإجمالي النهائي <strong>${formatAmount(detail.finalTotal)}</strong></p>
-        <label class="invoice-history-export-format">صيغة إعادة التصدير
-          <select class="invoice-history-export-select">
-            <option value="image-high" ${detail.outputFormat === 'image-high' ? 'selected' : ''}>صورة فائقة الجودة</option>
-            <option value="image" ${detail.outputFormat === 'image' ? 'selected' : ''}>صورة PNG</option>
-            <option value="excel" ${detail.outputFormat === 'excel' ? 'selected' : ''}>ملف Excel</option>
-          </select>
-        </label>
+        <div class="invoice-export-summary ${detail.discount ? 'has-discount' : ''}">
+          <div class="invoice-export-count-card"><span>عدد الأصناف</span><strong>${detail.itemCount}</strong></div>
+          <div class="invoice-export-count-card"><span>عدد القطع</span><strong>${detail.totalPieces}</strong></div>
+          <div class="invoice-export-total-card">
+            <span>${detail.discount ? 'الإجمالي قبل الخصم' : 'إجمالي الفاتورة'}</span>
+            <strong>${formatAmount(detail.discount ? detail.invoiceTotal : detail.finalTotal)}</strong>
+          </div>
+          ${discountSummary}
+        </div>
       </div>
       <footer class="invoice-history-detail-actions">
         <button type="button" class="secondary-button invoice-history-detail-edit">تعديل</button>
-        <button type="button" class="primary-button invoice-history-detail-export">إعادة التصدير</button>
+        <button type="button" class="primary-button invoice-history-detail-export">تصدير</button>
       </footer>
     </section>
   `
@@ -2722,7 +2822,7 @@ function renderInvoiceHistoryDetail(
   }
   backdrop.querySelector<HTMLButtonElement>('.invoice-history-detail-close')!.addEventListener('click', close)
   backdrop.querySelector<HTMLButtonElement>('.invoice-history-detail-edit')?.addEventListener('click', () => {
-    openInvoiceHistoryEditor(ownerId, detail, backdrop, onUpdated)
+    openInvoiceHistoryEditor(ownerId, detail, close, onUpdated)
   })
   backdrop.querySelector<HTMLButtonElement>('.invoice-history-detail-changes')?.addEventListener('click', () => {
     void openInvoiceHistoryChangeLog(ownerId, detail)
@@ -2732,8 +2832,6 @@ function renderInvoiceHistoryDetail(
   })
   backdrop.querySelector<HTMLButtonElement>('.invoice-history-detail-export')!.addEventListener('click', (event) => {
     const button = event.currentTarget as HTMLButtonElement
-    const outputFormat = backdrop.querySelector<HTMLSelectElement>('.invoice-history-export-select')!.value
-    if (outputFormat !== 'image' && outputFormat !== 'image-high' && outputFormat !== 'excel') return
     const quantities = new Map(invoiceHistoryExportRows(detail).map((row) => [row.product.id, row.quantity]))
     void previewAndExportInvoice(
       button,
@@ -2741,15 +2839,16 @@ function renderInvoiceHistoryDetail(
       quantities,
       new Map(),
       detail.customerName,
+      detail.customerAddress,
       detail.customerPhone,
       detail.organizerName,
       detail.discount,
       detail.currency,
       async () => detail.number,
-      outputFormat,
-      backdrop,
-      close,
+      undefined,
+      undefined,
       detail,
+      false,
     )
   })
   document.addEventListener('keydown', handleKeydown)
@@ -2760,7 +2859,7 @@ function renderInvoiceHistoryDetail(
 function openInvoiceHistoryEditor(
   ownerId: string,
   original: InvoiceHistoryDetail,
-  sourceBackdrop: HTMLElement,
+  closeSource: () => void,
   onUpdated?: (summary: InvoiceHistorySummary) => void,
 ) {
   if (original.syncStatus !== 'synced') {
@@ -2782,7 +2881,6 @@ function openInvoiceHistoryEditor(
       <header class="invoice-history-detail-header">
         <div>
           <h3 id="invoice-history-editor-title">تعديل الفاتورة <bdi dir="ltr">${escapeHtml(original.number)}</bdi></h3>
-          <p>سيُحدَّث سجل الفاتورة نفسه، وتُحفظ تفاصيل التغييرات فقط.</p>
         </div>
         <button type="button" class="invoice-history-editor-close" aria-label="إغلاق">${svg('close')}</button>
       </header>
@@ -2793,6 +2891,7 @@ function openInvoiceHistoryEditor(
         </button>
         <div class="invoice-history-editor-contact-fields" id="invoice-history-editor-contact-fields" hidden>
           <label>اسم الزبون<input class="invoice-history-edit-customer" type="text" maxlength="80" value="${escapeHtml(original.customerName)}"></label>
+          <label>العنوان<input class="invoice-history-edit-address" type="text" maxlength="100" value="${escapeHtml(original.customerAddress)}"></label>
           <label>رقم الهاتف<input class="invoice-history-edit-phone" type="tel" maxlength="24" value="${escapeHtml(original.customerPhone)}"></label>
           <label>منظّم الفاتورة<input class="invoice-history-edit-organizer" type="text" maxlength="80" value="${escapeHtml(original.organizerName)}"></label>
         </div>
@@ -2811,9 +2910,27 @@ function openInvoiceHistoryEditor(
       </div>
       <footer class="invoice-history-editor-footer">
         <p class="invoice-history-edit-error" role="alert"></p>
-        <button type="button" class="secondary-button invoice-history-edit-add">إضافة صنف</button>
+        <button type="button" class="invoice-history-edit-discount-toggle" aria-expanded="false" aria-controls="invoice-history-edit-discount-panel">
+          <span>الخصم</span>
+          <span class="invoice-history-edit-discount-status"></span>
+          ${svg('arrowUp')}
+        </button>
+        <div class="invoice-history-edit-discount-panel" id="invoice-history-edit-discount-panel" hidden>
+          <fieldset class="invoice-discount-options">
+            <legend>تفعيل الخصم</legend>
+            <div class="invoice-discount-option">
+              <button type="button" data-history-edit-discount-mode="percentage" aria-pressed="false">خصم مئوي</button>
+              <label class="invoice-discount-value"><input data-history-edit-discount-percentage type="number" min="0.01" max="100" step="0.01" inputmode="decimal" aria-label="نسبة الخصم بالمئة" value="${original.discount?.mode === 'percentage' ? original.discount.value : ''}" disabled><span>%</span></label>
+            </div>
+            <div class="invoice-discount-option">
+              <button type="button" data-history-edit-discount-mode="amount" aria-pressed="false">خصم بمبلغ ثابت</button>
+              <label class="invoice-discount-value${original.currency === 'syp' ? ' invoice-discount-value-syp' : ''}"><input data-history-edit-discount-amount type="number" min="${priceStep}" step="${priceStep}" inputmode="decimal" aria-label="قيمة الخصم بالعملة المحددة" value="${original.discount?.mode === 'amount' ? original.discount.value : ''}" disabled><span>${original.currency === 'syp' ? 'ل.س' : '$'}</span></label>
+            </div>
+          </fieldset>
+        </div>
         <div class="invoice-history-editor-actions">
           <button type="button" class="secondary-button invoice-history-editor-cancel">إلغاء</button>
+          <button type="button" class="secondary-button invoice-history-edit-add">إضافة صنف</button>
           <button type="button" class="primary-button invoice-history-editor-confirm">حفظ التعديل</button>
         </div>
       </footer>
@@ -2822,18 +2939,104 @@ function openInvoiceHistoryEditor(
   const contactPanel = backdrop.querySelector<HTMLElement>('.invoice-history-editor-contact')!
   const contactToggle = backdrop.querySelector<HTMLButtonElement>('.invoice-history-editor-contact-toggle')!
   const contactFields = backdrop.querySelector<HTMLElement>('.invoice-history-editor-contact-fields')!
+  const editItems = backdrop.querySelector<HTMLElement>('.invoice-history-edit-items')!
+  const discountToggle = backdrop.querySelector<HTMLButtonElement>('.invoice-history-edit-discount-toggle')!
+  const discountPanel = backdrop.querySelector<HTMLElement>('.invoice-history-edit-discount-panel')!
+  const discountStatus = backdrop.querySelector<HTMLElement>('.invoice-history-edit-discount-status')!
+  const discountPercentageInput = backdrop.querySelector<HTMLInputElement>('[data-history-edit-discount-percentage]')!
+  const discountAmountInput = backdrop.querySelector<HTMLInputElement>('[data-history-edit-discount-amount]')!
+  const discountModeButtons = [...backdrop.querySelectorAll<HTMLButtonElement>('[data-history-edit-discount-mode]')]
+  let activeDiscountMode: NonNullable<InvoiceHistoryDetail['discount']>['mode'] | null = original.discount?.mode ?? null
+  const formatEditDiscountAmount = (value: number) => original.currency === 'syp' ? `${syp(value)} ل.س` : `${money(value)} $`
+  const currentEditInvoiceTotal = () => [...backdrop.querySelectorAll<HTMLElement>('[data-history-edit-item]:not(.is-removed)')]
+    .reduce((total, row) => {
+      const quantity = Number(row.querySelector<HTMLInputElement>('[data-history-edit-quantity]')!.value)
+      const price = Number(row.querySelector<HTMLInputElement>('[data-history-edit-price]')!.value)
+      if (!Number.isSafeInteger(quantity) || quantity < 1 || !Number.isFinite(price) || price <= 0) return total
+      return total + quantity * price
+    }, 0)
+  const updateEditDiscount = () => {
+    const invoiceTotal = currentEditInvoiceTotal()
+    discountModeButtons.forEach((modeButton) => {
+      const selected = modeButton.dataset.historyEditDiscountMode === activeDiscountMode
+      modeButton.setAttribute('aria-pressed', String(selected))
+      modeButton.classList.toggle('is-active', selected)
+    })
+    discountPercentageInput.disabled = activeDiscountMode !== 'percentage'
+    discountAmountInput.disabled = activeDiscountMode !== 'amount'
+    discountAmountInput.max = String(Math.max(invoiceTotal, Number(discountAmountInput.min)))
+    if (!activeDiscountMode) {
+      discountStatus.textContent = 'لا يوجد خصم'
+      return
+    }
+    const input = activeDiscountMode === 'percentage' ? discountPercentageInput : discountAmountInput
+    const rawValue = Number(input.value)
+    if (!input.value.trim() || !Number.isFinite(rawValue) || rawValue <= 0 || invoiceTotal <= 0) {
+      discountStatus.textContent = 'أدخل قيمة الخصم'
+      return
+    }
+    const value = activeDiscountMode === 'percentage'
+      ? Math.min(rawValue, 100)
+      : Math.min(rawValue, invoiceTotal)
+    const rawAmount = activeDiscountMode === 'percentage' ? invoiceTotal * value / 100 : value
+    const amount = Math.min(invoiceTotal, original.currency === 'syp' ? Math.round(rawAmount) : Number(rawAmount.toFixed(2)))
+    const finalTotal = Number((invoiceTotal - amount).toFixed(original.currency === 'syp' ? 0 : 2))
+    discountStatus.textContent = `الخصم ${formatEditDiscountAmount(amount)} · النهائي ${formatEditDiscountAmount(finalTotal)}`
+  }
+  const setDiscountPanelExpanded = (expanded: boolean) => {
+    discountToggle.setAttribute('aria-expanded', String(expanded))
+    discountPanel.hidden = !expanded
+  }
+  discountToggle.addEventListener('click', () => {
+    setDiscountPanelExpanded(discountToggle.getAttribute('aria-expanded') !== 'true')
+  })
+  discountModeButtons.forEach((modeButton) => {
+    modeButton.addEventListener('click', () => {
+      const mode = modeButton.dataset.historyEditDiscountMode
+      if (mode !== 'percentage' && mode !== 'amount') return
+      if (activeDiscountMode === mode) {
+        activeDiscountMode = null
+        if (mode === 'percentage') discountPercentageInput.value = ''
+        else discountAmountInput.value = ''
+      } else {
+        if (activeDiscountMode === 'percentage') discountPercentageInput.value = ''
+        if (activeDiscountMode === 'amount') discountAmountInput.value = ''
+        activeDiscountMode = mode
+      }
+      updateEditDiscount()
+    })
+  })
+  discountPercentageInput.addEventListener('input', () => {
+    const value = Number(discountPercentageInput.value)
+    if (Number.isFinite(value) && value > 100) discountPercentageInput.value = '100'
+    updateEditDiscount()
+  })
+  discountAmountInput.addEventListener('input', () => {
+    const value = Number(discountAmountInput.value)
+    const invoiceTotal = currentEditInvoiceTotal()
+    if (Number.isFinite(value) && value > invoiceTotal) discountAmountInput.value = String(invoiceTotal)
+    updateEditDiscount()
+  })
+  editItems.addEventListener('input', updateEditDiscount)
+  editItems.addEventListener('click', (event) => {
+    if ((event.target as HTMLElement).closest('[data-history-edit-remove]')) updateEditDiscount()
+  })
+  updateEditDiscount()
   const collapseContact = () => {
     contactToggle.setAttribute('aria-expanded', 'false')
     contactFields.hidden = true
   }
-  const handleContactOutsideClick = (event: MouseEvent) => {
-    if (event.target instanceof Node && contactPanel.contains(event.target)) return
-    collapseContact()
+  const handleEditorOutsideClick = (event: MouseEvent) => {
+    if (!(event.target instanceof Node)) return
+    if (!contactPanel.contains(event.target)) collapseContact()
+    if (!discountToggle.contains(event.target) && !discountPanel.contains(event.target)) {
+      setDiscountPanelExpanded(false)
+    }
   }
   const close = () => {
     if (saving && isCurrentEditor()) return
     document.removeEventListener('keydown', handleKeydown)
-    document.removeEventListener('click', handleContactOutsideClick)
+    document.removeEventListener('click', handleEditorOutsideClick)
     window.removeEventListener('asaar:session-invalidated', close)
     backdrop.remove()
   }
@@ -2845,7 +3048,7 @@ function openInvoiceHistoryEditor(
     contactToggle.setAttribute('aria-expanded', String(!isExpanded))
     contactFields.hidden = isExpanded
   })
-  document.addEventListener('click', handleContactOutsideClick)
+  document.addEventListener('click', handleEditorOutsideClick)
   backdrop.querySelector<HTMLButtonElement>('.invoice-history-editor-close')!.addEventListener('click', close)
   backdrop.querySelector<HTMLButtonElement>('.invoice-history-editor-cancel')!.addEventListener('click', close)
   backdrop.querySelectorAll<HTMLButtonElement>('[data-history-edit-remove]').forEach((removeButton) => {
@@ -3109,7 +3312,6 @@ function openInvoiceHistoryEditor(
     picker.querySelector<HTMLButtonElement>('.invoice-history-product-picker-close')!.addEventListener('click', closePicker)
     picker.querySelector<HTMLButtonElement>('[data-history-product-cancel]')!.addEventListener('click', closePicker)
     confirmButton.addEventListener('click', () => {
-      const editItems = backdrop.querySelector<HTMLElement>('.invoice-history-edit-items')!
       const invalidSelection = [...selectedQuantities.keys()].some((productId) => {
         const product = pickerProducts.find((item) => item.id === productId)
         return !product || unitPrice(product) === null
@@ -3127,6 +3329,7 @@ function openInvoiceHistoryEditor(
         editItems.append(createEditItemRow(product.id, currentItem?.name || product.name, quantity, price, newItemIndex))
         newItemIndex += 1
       })
+      updateEditDiscount()
       closePicker()
     })
     picker.addEventListener('click', (event) => {
@@ -3168,15 +3371,33 @@ function openInvoiceHistoryEditor(
       return
     }
     const invoiceTotal = Number(items.reduce((total, item) => total + item.price * item.quantity, 0).toFixed(original.currency === 'syp' ? 0 : 2))
-    let discount = original.discount ? { ...original.discount } : null
-    if (discount) {
-      const rawAmount = discount.mode === 'percentage' ? invoiceTotal * discount.value / 100 : discount.amount
-      discount.amount = Math.min(invoiceTotal, original.currency === 'syp' ? Math.round(rawAmount) : Number(rawAmount.toFixed(2)))
-      if (!discount.amount) discount = null
+    let discount: InvoiceHistoryDetail['discount'] = null
+    if (activeDiscountMode) {
+      const input = activeDiscountMode === 'percentage' ? discountPercentageInput : discountAmountInput
+      const rawValue = Number(input.value)
+      if (!input.value.trim() || !Number.isFinite(rawValue) || rawValue <= 0) {
+        error.textContent = 'أدخل قيمة صالحة للخصم، أو اضغط على نوع الخصم المحدد لإلغائه.'
+        setDiscountPanelExpanded(true)
+        input.focus()
+        return
+      }
+      const value = activeDiscountMode === 'percentage'
+        ? Math.min(rawValue, 100)
+        : Math.min(rawValue, invoiceTotal)
+      const rawAmount = activeDiscountMode === 'percentage' ? invoiceTotal * value / 100 : value
+      const amount = Math.min(invoiceTotal, original.currency === 'syp' ? Math.round(rawAmount) : Number(rawAmount.toFixed(2)))
+      if (!amount) {
+        error.textContent = 'قيمة الخصم أقل من الحد الممكن لهذه العملة.'
+        setDiscountPanelExpanded(true)
+        input.focus()
+        return
+      }
+      discount = { mode: activeDiscountMode, value, amount, printOnInvoice: true }
     }
     const updated: InvoiceHistoryDetail = {
       ...original,
       customerName: backdrop.querySelector<HTMLInputElement>('.invoice-history-edit-customer')!.value.trim(),
+      customerAddress: backdrop.querySelector<HTMLInputElement>('.invoice-history-edit-address')!.value.trim(),
       customerPhone: backdrop.querySelector<HTMLInputElement>('.invoice-history-edit-phone')!.value.trim(),
       organizerName: backdrop.querySelector<HTMLInputElement>('.invoice-history-edit-organizer')!.value.trim(),
       invoiceTotal,
@@ -3228,6 +3449,10 @@ function openInvoiceHistoryEditor(
           ...changes,
         ]
       }
+      const changedAt = new Date().toISOString()
+      changes = changes.map((change) => change.revision === updated.revision
+        ? { ...change, changedAt }
+        : change)
       const savedLocally = await saveInvoiceHistoryEditRecord(ownerId, original, updated, changes)
       saving = false
       if (!isCurrentEditor()) {
@@ -3235,12 +3460,12 @@ function openInvoiceHistoryEditor(
         return
       }
       close()
-      sourceBackdrop.remove()
+      closeSource()
+      document.querySelector<HTMLElement>('.modal-backdrop:has(.invoice-modal)')?.remove()
       onUpdated?.(invoiceHistorySummary(updated))
-      renderInvoiceHistoryDetail(ownerId, updated, onUpdated)
       showToast(savedLocally
-        ? 'تم حفظ تعديل الفاتورة بنجاح.'
-        : 'تم حفظ التعديل في الحساب، لكن تعذر تحديث النسخة المحلية على هذا الجهاز.')
+        ? 'تم حفظ التعديلات بنجاح.'
+        : 'تم حفظ التعديلات في الحساب بنجاح، لكن تعذر تحديث النسخة المحلية على هذا الجهاز.')
     } catch (saveError) {
       console.error('Failed to save invoice history edit:', saveError)
       saving = false
@@ -3284,6 +3509,7 @@ function invoiceHistoryChangeEvents(
     if (oldValue !== newValue) changes.push(`تغيير ${label} من «${oldValue || 'غير محدد'}» إلى «${newValue || 'غير محدد'}».`)
   }
   compareField('اسم الزبون', before.customerName, after.customerName)
+  compareField('العنوان', before.customerAddress, after.customerAddress)
   compareField('هاتف الزبون', before.customerPhone, after.customerPhone)
   compareField('منظّم الفاتورة', before.organizerName, after.organizerName)
   if (JSON.stringify(before.discount) !== JSON.stringify(after.discount)) {
@@ -3294,14 +3520,6 @@ function invoiceHistoryChangeEvents(
     }
     changes.push(`تغيير الخصم من «${describeDiscount(before.discount)}» إلى «${describeDiscount(after.discount)}».`)
   }
-  if (before.outputFormat !== after.outputFormat) {
-    const formatName = (format: InvoiceHistoryDetail['outputFormat']) => ({
-      image: 'صورة PNG',
-      'image-high': 'صورة فائقة الجودة',
-      excel: 'ملف Excel',
-    })[format]
-    changes.push(`تغيير صيغة التصدير من «${formatName(before.outputFormat)}» إلى «${formatName(after.outputFormat)}».`)
-  }
   if (before.invoiceTotal !== after.invoiceTotal) {
     changes.push(`تغيير مجموع الأصناف من ${formatAmount(before.invoiceTotal)} إلى ${formatAmount(after.invoiceTotal)}.`)
   }
@@ -3311,12 +3529,13 @@ function invoiceHistoryChangeEvents(
   return changes
 }
 
-function invoiceHistoryChangeRecords(revision: number, descriptions: string[]): InvoiceHistoryChange[] {
+function invoiceHistoryChangeRecords(revision: number, descriptions: string[], changedAt?: string): InvoiceHistoryChange[] {
   return descriptions.map((description, operationIndex) => ({
     sequence: `${String(revision).padStart(16, '0')}-${String(99_999_999 - operationIndex).padStart(8, '0')}`,
     revision,
     operationIndex,
     description,
+    ...(changedAt ? { changedAt } : {}),
   }))
 }
 
@@ -3404,7 +3623,9 @@ async function openInvoiceHistoryChangeLog(ownerId: string, detail: InvoiceHisto
     changesContainer.innerHTML = changes.length
       ? changes.slice(0, visibleLimit).map((change) => `
         <article class="invoice-history-change-operation">
-          <h4>التعديل رقم ${Math.max(1, change.revision - 1)}</h4>
+          <h4>${escapeHtml(change.changedAt
+            ? new Date(change.changedAt).toLocaleString('ar', { dateStyle: 'medium', timeStyle: 'medium' })
+            : 'وقت التعديل غير مسجل')}</h4>
           <p>${escapeHtml(change.description)}</p>
         </article>
       `).join('')
@@ -3582,17 +3803,10 @@ function renderBackupSettings(content: HTMLElement) {
         <p class="backup-status" id="user-backup-status" role="status" aria-live="polite"></p>
         <div id="user-backup-preview"></div>
       </div>
-      <div class="backup-summary backup-excel-export">
-        <h3>تصدير مختصر لبرنامج Excel</h3>
-        <p>ينزّل ملف Excel يحتوي على أسماء المنتجات وأسعارها بالدولار فقط، لتتمكن من فتحه والاحتفاظ به في Excel أو تطبيقات الجداول.</p>
-        <p class="backup-warning">هذا الملف لا يشمل الفئات أو الصور أو الإعدادات، ولا يغني عن النسخة الاحتياطية الرئيسية التي تحفظ جميع بياناتك وإعداداتك.</p>
-        <button class="primary-button" id="export-products" type="button">تنزيل ملف Excel</button>
-      </div>
     </section>
   `
   const createButton = content.querySelector<HTMLButtonElement>('#create-user-backup')!
   const chooseButton = content.querySelector<HTMLButtonElement>('#choose-user-backup')!
-  const exportButton = content.querySelector<HTMLButtonElement>('#export-products')!
   const fileInput = content.querySelector<HTMLInputElement>('#user-backup-file')!
   const status = content.querySelector<HTMLElement>('#user-backup-status')!
   const preview = content.querySelector<HTMLElement>('#user-backup-preview')!
@@ -3603,9 +3817,6 @@ function renderBackupSettings(content: HTMLElement) {
   const autoBackupDownloadButton = content.querySelector<HTMLButtonElement>('#auto-backup-download')!
   let creatingBackup = false
   const isCurrentSession = () => currentUser?.uid === user.uid && dataUserId === ownerId && authSessionId === sessionId
-  exportButton.addEventListener('click', (event) => {
-    void exportProductsToExcel(event.currentTarget as HTMLButtonElement)
-  })
   const setStatus = (message: string, isError = false) => {
     status.textContent = message
     status.classList.toggle('is-error', isError)
@@ -3951,21 +4162,13 @@ function renderInvoiceModal() {
   let activeType: InvoiceType = 'wholesale'
   let sortSelectedFirst = false
   let exportDialogOpening = false
-  let invoiceNumberPromise: Promise<string> | null = null
-  const getInvoiceNumber = () => {
-    if (!invoiceNumberPromise) {
-      invoiceNumberPromise = getNextInvoiceNumber(dataUserId).catch((error: unknown) => {
-        invoiceNumberPromise = null
-        throw error
-      })
-    }
-    return invoiceNumberPromise
-  }
   const element = modal(`
-    <button class="modal-close invoice-close" aria-label="إغلاق">${svg('close')}</button>
-    <button class="invoice-history-open" type="button" aria-label="سجل الفواتير" title="سجل الفواتير">${historySvg}</button>
     <div class="invoice-modal">
-      <h2>حساب فاتورة</h2>
+      <div class="invoice-modal-header">
+        <button class="modal-close invoice-close" aria-label="إغلاق">${svg('close')}</button>
+        <h2>حساب فاتورة</h2>
+        <button class="invoice-history-open" type="button" aria-label="سجل الفواتير" title="سجل الفواتير">${historySvg}<span>سجل الفواتير</span></button>
+      </div>
       <div class="invoice-tabs" role="tablist" aria-label="نوع السعر">
         <button type="button" data-invoice-type="wholesale" class="active" role="tab" aria-selected="true">جملة</button>
         <button type="button" data-invoice-type="retail" role="tab" aria-selected="false">مفرق</button>
@@ -3978,8 +4181,8 @@ function renderInvoiceModal() {
       <div class="invoice-summary" id="invoice-summary"></div>
       <div class="invoice-export-actions">
         <div class="invoice-export-buttons">
-          <button class="primary-button invoice-export" id="export-invoice-usd" type="button">تصدير بالدولار</button>
-          <button class="primary-button invoice-export invoice-export-syp" id="export-invoice-syp" type="button" ${settings.syriaEnabled && settings.exchangeRate > 0 ? '' : 'disabled'}>تصدير بالليرة</button>
+          <button class="primary-button invoice-export" id="export-invoice-usd" type="button">متابعة بالدولار</button>
+          <button class="primary-button invoice-export invoice-export-syp" id="export-invoice-syp" type="button" ${settings.syriaEnabled && settings.exchangeRate > 0 ? '' : 'disabled'}>متابعة بالليرة</button>
         </div>
       </div>
     </div>
@@ -4309,9 +4512,9 @@ function renderInvoiceModal() {
     }
     exportDialogOpening = true
     button.disabled = true
-    let invoiceNumber: string
+    let expectedInvoiceNumber: string
     try {
-      invoiceNumber = await getInvoiceNumber()
+      expectedInvoiceNumber = await getExpectedInvoiceNumber(dataUserId)
     } catch (error) {
       console.error('Failed to prepare invoice export:', error)
       const errorMessage = error instanceof Error ? error.message : ''
@@ -4332,14 +4535,22 @@ function renderInvoiceModal() {
     backdrop.innerHTML = `
       <section class="invoice-customer-export-dialog" role="dialog" aria-modal="true" aria-labelledby="invoice-customer-export-title">
         <button type="button" class="invoice-customer-export-close" aria-label="إغلاق">${svg('close')}</button>
-        <h3 id="invoice-customer-export-title">تصدير الفاتورة</h3>
-        <p class="invoice-export-number">فاتورة رقم <bdi dir="ltr">${invoiceNumber}</bdi></p>
-        <label for="invoice-customer-export-name">اسم الزبون <span>(اختياري)</span></label>
-        <input id="invoice-customer-export-name" type="text" maxlength="80" placeholder="أدخل اسم الزبون إن رغبت لطباعته مع الفاتورة" autocomplete="name">
-        <label for="invoice-customer-export-phone">رقم هاتف الزبون <span>(اختياري)</span></label>
-        <input id="invoice-customer-export-phone" type="tel" maxlength="24" inputmode="tel" placeholder="أدخل رقم هاتف الزبون إن رغبت لطباعته مع الفاتورة" autocomplete="tel">
-        <label for="invoice-organizer-export-name">اسم منظم الفاتورة <span>(اختياري)</span></label>
-        <input id="invoice-organizer-export-name" type="text" maxlength="80" placeholder="أدخل اسم منظم الفاتورة إن رغبت لطباعته مع الفاتورة" autocomplete="name">
+        <h3 id="invoice-customer-export-title">حفظ الفاتورة</h3>
+        <p class="invoice-export-number">الرقم المتوقع <bdi dir="ltr">${expectedInvoiceNumber}</bdi></p>
+        <div class="invoice-customer-export-fields">
+          <label class="invoice-customer-export-field" for="invoice-customer-export-name">اسم الزبون
+            <input id="invoice-customer-export-name" type="text" maxlength="80" placeholder="اسم الزبون إن رغبت" autocomplete="name">
+          </label>
+          <label class="invoice-customer-export-field" for="invoice-customer-export-address">العنوان
+            <input id="invoice-customer-export-address" type="text" maxlength="100" placeholder="العنوان إن رغبت" autocomplete="street-address">
+          </label>
+          <label class="invoice-customer-export-field" for="invoice-customer-export-phone">رقم الهاتف
+            <input id="invoice-customer-export-phone" type="tel" maxlength="24" inputmode="tel" placeholder="رقم الهاتف إن رغبت" autocomplete="tel">
+          </label>
+          <label class="invoice-customer-export-field" for="invoice-organizer-export-name">منظّم الفاتورة
+            <input id="invoice-organizer-export-name" type="text" maxlength="80" placeholder="اسم المنظّم إن رغبت" autocomplete="name">
+          </label>
+        </div>
         <div class="invoice-export-summary">
           <div class="invoice-export-count-card"><span>عدد الأصناف</span><strong>${rows.length}</strong></div>
           <div class="invoice-export-count-card"><span>عدد القطع</span><strong>${totalPieces}</strong></div>
@@ -4348,12 +4559,6 @@ function renderInvoiceModal() {
           <div class="invoice-export-final-card" hidden><span>الإجمالي بعد الخصم</span><strong data-invoice-total-after><bdi dir="${currency === 'syp' ? 'rtl' : 'ltr'}">${formatAmount(invoiceTotal)}</bdi></strong></div>
         </div>
         <div class="invoice-export-controls">
-          <fieldset class="invoice-export-format">
-            <legend>نوع التصدير</legend>
-            <label><input type="radio" name="invoice-export-format" value="image-high" aria-label="صورة فائقة الجودة" checked> صورة فائقة</label>
-            <label><input type="radio" name="invoice-export-format" value="image"> صورة PNG</label>
-            <label><input type="radio" name="invoice-export-format" value="excel"> ملف Excel</label>
-          </fieldset>
           <fieldset class="invoice-discount-options">
             <legend>تفعيل الخصم</legend>
             <div class="invoice-discount-option">
@@ -4367,25 +4572,22 @@ function renderInvoiceModal() {
           </fieldset>
         </div>
         <div class="invoice-export-footer-row">
-          <p>سيتم تصدير الفاتورة ${currency === 'syp' ? 'بالليرة السورية' : 'بالدولار'}.</p>
-          <label class="invoice-print-discount" hidden><input id="invoice-print-discount" type="checkbox">طباعة الخصم مع الفاتورة</label>
+          <p>سيتم حفظ الفاتورة ${currency === 'syp' ? 'بالليرة السورية' : 'بالدولار'} في سجل الفواتير.</p>
         </div>
         <div class="invoice-customer-export-actions">
           <button type="button" class="secondary-button invoice-customer-export-cancel">إلغاء</button>
-          <button type="button" class="primary-button invoice-customer-export-confirm">معاينة الفاتورة</button>
+          <button type="button" class="primary-button invoice-customer-export-confirm">حفظ الفاتورة</button>
         </div>
       </section>
     `
     const nameInput = backdrop.querySelector<HTMLInputElement>('#invoice-customer-export-name')!
+    const addressInput = backdrop.querySelector<HTMLInputElement>('#invoice-customer-export-address')!
     const phoneInput = backdrop.querySelector<HTMLInputElement>('#invoice-customer-export-phone')!
     const organizerInput = backdrop.querySelector<HTMLInputElement>('#invoice-organizer-export-name')!
     const percentageInput = backdrop.querySelector<HTMLInputElement>('#invoice-discount-percentage')!
     const amountInput = backdrop.querySelector<HTMLInputElement>('#invoice-discount-amount')!
-    const printDiscountLabel = backdrop.querySelector<HTMLLabelElement>('.invoice-print-discount')!
-    const printDiscountInput = backdrop.querySelector<HTMLInputElement>('#invoice-print-discount')!
     const modeButtons = [...backdrop.querySelectorAll<HTMLButtonElement>('[data-invoice-discount-mode]')]
     let activeDiscountMode: InvoiceDiscount['mode'] | null = null
-    let discountWasActive = false
     const getActiveDiscount = (): Omit<InvoiceDiscount, 'printOnInvoice'> | null => {
       if (!activeDiscountMode) return null
       const input = activeDiscountMode === 'percentage' ? percentageInput : amountInput
@@ -4400,10 +4602,6 @@ function renderInvoiceModal() {
     }
     const renderDiscountSummary = () => {
       const discount = getActiveDiscount()
-      if (discount && !discountWasActive) printDiscountInput.checked = true
-      if (!discount) printDiscountInput.checked = false
-      discountWasActive = Boolean(discount)
-      printDiscountLabel.hidden = !discount
       modeButtons.forEach((modeButton) => {
         const selected = modeButton.dataset.invoiceDiscountMode === activeDiscountMode
         modeButton.setAttribute('aria-pressed', String(selected))
@@ -4461,33 +4659,64 @@ function renderInvoiceModal() {
     const confirmButton = backdrop.querySelector<HTMLButtonElement>('.invoice-customer-export-confirm')!
     confirmButton.addEventListener('click', () => {
       const customerName = nameInput.value.trim()
+      const customerAddress = addressInput.value.trim()
       const customerPhone = phoneInput.value.trim()
       const organizerName = organizerInput.value.trim()
       const activeDiscount = getActiveDiscount()
-      const discount = activeDiscount ? { ...activeDiscount, printOnInvoice: printDiscountInput.checked } : null
-      const format = backdrop.querySelector<HTMLInputElement>('input[name="invoice-export-format"]:checked')!.value
-      if (format !== 'image' && format !== 'image-high' && format !== 'excel') {
-        showToast('نوع تصدير الفاتورة غير صالح.')
-        return
-      }
+      const discount = activeDiscount ? { ...activeDiscount, printOnInvoice: true } : null
       confirmButton.disabled = true
-      void previewAndExportInvoice(
-        button,
-        invoiceType,
-        exportQuantities,
-        exportPriceOverrides,
-        customerName,
-        customerPhone,
-        organizerName,
-        discount,
-        currency,
-        getInvoiceNumber,
-        format,
-        backdrop,
-        closeDialog,
-      ).finally(() => {
-        if (backdrop.isConnected) confirmButton.disabled = false
-      })
+      confirmButton.textContent = 'جارٍ حفظ الفاتورة...'
+      void (async () => {
+        const ownerId = dataUserId
+        const sessionId = authSessionId
+        const isCurrentSession = () => currentUser !== null && currentUser.uid === ownerId
+          && dataUserId === ownerId && authSessionId === sessionId
+        try {
+          if (!isCurrentSession()) throw new Error('انتهت جلسة تسجيل الدخول؛ سجّل الدخول مجددًا لحفظ الفاتورة.')
+          const invoiceTotal = rows.reduce((total, row) => total + row.total, 0)
+          const discountAmount = discount?.amount || 0
+          const draft: Omit<InvoiceHistoryDetail, 'number' | 'syncStatus'> = {
+            id: doc(invoicesPath(ownerId)).id,
+            invoiceType,
+            currency,
+            createdAt: new Date().toISOString(),
+            customerName,
+            customerAddress,
+            customerPhone,
+            organizerName,
+            invoiceTotal,
+            finalTotal: invoiceTotal - discountAmount,
+            itemCount: rows.length,
+            totalPieces: rows.reduce((total, row) => total + row.quantity, 0),
+            revision: 1,
+            changeLogStartRevision: 0,
+            discount,
+            items: rows.map((row) => ({
+              productId: row.product.id,
+              name: row.product.name,
+              quantity: row.quantity,
+              price: row.price,
+            })),
+          }
+          const savedInvoice = await saveNewInvoiceHistoryRecord(ownerId, draft)
+          if (!isCurrentSession()) return
+          closeDialog()
+          element.remove()
+          quantities.clear()
+          priceOverrides.clear()
+          openInvoiceHistoryDialog(document.querySelector<HTMLButtonElement>('#open-invoice') ?? historyButton)
+          showToast(savedInvoice.synced
+            ? savedInvoice.cached
+              ? `تم حفظ الفاتورة رقم ${savedInvoice.detail.number} في سجل الفواتير.`
+              : `تم حفظ الفاتورة رقم ${savedInvoice.detail.number} في الحساب، لكن تعذر تحديث النسخة المحلية.`
+            : `تم حفظ الفاتورة ${savedInvoice.detail.number} في سجل الفواتير على هذا الجهاز، وستتم مزامنتها عند توفر الاتصال.`)
+        } catch (error) {
+          console.error('Failed to save invoice from invoice dialog:', error)
+          confirmButton.disabled = false
+          confirmButton.textContent = 'حفظ الفاتورة'
+          showToast(error instanceof Error ? error.message : 'تعذر حفظ الفاتورة. حاول مجددًا.')
+        }
+      })()
     })
     backdrop.addEventListener('click', (event) => {
       if (event.target === backdrop) closeDialog()
@@ -4558,7 +4787,6 @@ function getInvoiceExportRows(
 
 function openInvoiceExportPreview(
   pageImages: Blob[],
-  outputFormat: 'image' | 'image-high' | 'excel',
   sourceDialog: HTMLElement,
 ): Promise<boolean> {
   const backdrop = document.createElement('div')
@@ -4568,15 +4796,12 @@ function openInvoiceExportPreview(
       <header class="invoice-export-preview-header">
         <div>
           <h3 id="invoice-export-preview-title">معاينة الفاتورة</h3>
-          <p id="invoice-export-preview-description">${outputFormat === 'excel'
-            ? 'هذه معاينة لشكل الفاتورة؛ ملف Excel الناتج سيكون جدولًا قابلًا للتحرير.'
-            : 'راجع جميع صفحات الفاتورة قبل تنزيلها.'}</p>
+          <p id="invoice-export-preview-description">راجع جميع صفحات الفاتورة قبل تنزيلها.</p>
         </div>
         <button type="button" class="invoice-export-preview-close" aria-label="إغلاق المعاينة">${svg('close')}</button>
       </header>
       <div class="invoice-export-preview-pages" aria-label="صفحات الفاتورة"></div>
       <footer class="invoice-export-preview-actions">
-        <button type="button" class="secondary-button invoice-export-preview-back">العودة للتعديل</button>
         <button type="button" class="primary-button invoice-export-preview-confirm">تأكيد التصدير</button>
       </footer>
     </section>
@@ -4614,7 +4839,7 @@ function openInvoiceExportPreview(
       sourceContent?.removeAttribute('inert')
       previewUrls.forEach((url) => URL.revokeObjectURL(url))
       if (!confirmed && sourceDialog.isConnected) {
-        sourceDialog.querySelector<HTMLButtonElement>('.invoice-customer-export-confirm, .invoice-history-detail-export')?.focus()
+        sourceDialog.querySelector<HTMLButtonElement>('.invoice-customer-export-confirm, .invoice-history-detail-export, .invoice-history-card-preview')?.focus()
       }
       resolve(confirmed)
     }
@@ -4626,168 +4851,11 @@ function openInvoiceExportPreview(
       if (event.target === backdrop) finish(false)
     })
     backdrop.querySelector<HTMLButtonElement>('.invoice-export-preview-close')!.addEventListener('click', () => finish(false))
-    backdrop.querySelector<HTMLButtonElement>('.invoice-export-preview-back')!.addEventListener('click', () => finish(false))
     backdrop.querySelector<HTMLButtonElement>('.invoice-export-preview-confirm')!.addEventListener('click', () => finish(true))
     document.addEventListener('keydown', handleKeydown)
     window.addEventListener('asaar:session-invalidated', handleSessionInvalidated, { once: true })
-    backdrop.querySelector<HTMLButtonElement>('.invoice-export-preview-back')!.focus()
+    backdrop.querySelector<HTMLButtonElement>('.invoice-export-preview-confirm')!.focus()
   })
-}
-
-async function exportInvoiceToExcel(
-  button: HTMLButtonElement,
-  invoiceType: 'wholesale' | 'retail',
-  quantities: Map<string, number>,
-  priceOverrides: Map<string, Partial<Record<InvoiceType, InvoicePriceOverride>>>,
-  customerName: string,
-  customerPhone: string,
-  organizerName: string,
-  discount: InvoiceDiscount | null,
-  currency: 'usd' | 'syp',
-  getInvoiceNumber: () => Promise<string>,
-  preparedRows?: InvoiceExportRow[],
-  invoiceNumberOverride?: string,
-  createdAtOverride?: string,
-  historyPending = false,
-  isCurrentOwner: () => boolean = () => true,
-) {
-  if (!quantities.size) {
-    showToast('اختر صنفًا واحدًا على الأقل.')
-    return
-  }
-  if (!preparedRows && currency === 'syp' && (!settings.syriaEnabled || settings.exchangeRate <= 0)) {
-    showToast('فعّل الليرة وأدخل سعر الصرف من الإعدادات أولًا.')
-    return
-  }
-  button.disabled = true
-  try {
-    const rows = preparedRows ?? getInvoiceExportRows(invoiceType, quantities, priceOverrides, currency)
-    if (!rows.length) {
-      showToast('لا توجد أصناف صالحة للتصدير.')
-      return
-    }
-    const invoiceTotal = rows.reduce((total, row) => total + row.total, 0)
-    const discountAmount = discount?.amount || 0
-    const finalTotal = invoiceTotal - discountAmount
-    const printDiscount = Boolean(discount?.amount && discount.printOnInvoice)
-    const invoiceNumber = invoiceNumberOverride ?? await getInvoiceNumber()
-    const ExcelJS = await import('exceljs')
-    const workbook = new ExcelJS.Workbook()
-    const worksheet = workbook.addWorksheet('فاتورة', {
-      views: [{ rightToLeft: true, state: 'frozen', ySplit: 5 }],
-      pageSetup: { orientation: 'portrait', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 },
-    })
-    worksheet.columns = [
-      { key: 'order', width: 6 },
-      { key: 'name', width: 30 },
-      { key: 'quantity', width: 10 },
-      { key: 'price', width: 14 },
-      { key: 'total', width: 14 },
-    ]
-    const createdAt = createdAtOverride ?? new Date().toISOString()
-    const nowUtcPlusThree = new Date(Date.parse(createdAt) + (3 * 60 * 60 * 1000))
-    const isoUtcPlusThree = nowUtcPlusThree.toISOString()
-    const dateValue = isoUtcPlusThree.slice(0, 10).replaceAll('-', '/')
-    const timeValue = isoUtcPlusThree.slice(11, 16)
-    const fileTimeValue = isoUtcPlusThree.slice(11, 23).replaceAll(':', '-').replace('.', '-')
-    const titleRow = worksheet.addRow(['المسالمة للدراجات النارية وقطع الغيار'])
-    worksheet.mergeCells(`A${titleRow.number}:E${titleRow.number}`)
-    const invoiceNumberRow = worksheet.addRow([`رقم الفاتورة: ${invoiceNumber}`])
-    worksheet.mergeCells(`A${invoiceNumberRow.number}:E${invoiceNumberRow.number}`)
-    const customerOrganizerRow = worksheet.addRow([])
-    worksheet.mergeCells(`A${customerOrganizerRow.number}:E${customerOrganizerRow.number}`)
-    worksheet.getCell(`A${customerOrganizerRow.number}`).value = {
-      richText: [
-        { text: 'الزبون: ', font: { name: 'Cairo', size: 12, bold: false, color: { argb: 'FF203044' } } },
-        { text: customerName || '\u00a0'.repeat(30), font: { name: 'Cairo', size: 12, bold: true, color: { argb: 'FFC62828' } } },
-        { text: ' المحترم  |  ', font: { name: 'Cairo', size: 12, bold: false, color: { argb: 'FF203044' } } },
-        ...(customerPhone ? [
-          { text: 'هاتف الزبون: ', font: { name: 'Cairo', size: 12, bold: false, color: { argb: 'FF203044' } } },
-          { text: customerPhone, font: { name: 'Cairo', size: 12, bold: true, color: { argb: 'FF203044' } } },
-          { text: '  |  ', font: { name: 'Cairo', size: 12, bold: false, color: { argb: 'FF203044' } } },
-        ] : []),
-        { text: 'منظم الفاتورة: ', font: { name: 'Cairo', size: 12, bold: true, color: { argb: 'FFC62828' } } },
-        { text: organizerName || '\u00a0'.repeat(30), font: { name: 'Cairo', size: 12, bold: true, color: { argb: 'FFC62828' } } },
-        { text: `  |  التاريخ: ${dateValue}  |  الوقت: ${timeValue}`, font: { name: 'Cairo', size: 12, bold: false, color: { argb: 'FF203044' } } },
-      ],
-    }
-    worksheet.addRow([])
-    const headerRow = worksheet.addRow(['م', 'الصنف', 'الكمية', `السعر (${currency === 'syp' ? 'ل.س' : '$'})`, `الإجمالي (${currency === 'syp' ? 'ل.س' : '$'})`])
-    rows.forEach(({ product, quantity, price, total }, index) => {
-      worksheet.addRow({
-        order: index + 1,
-        name: product.name,
-        quantity,
-        price,
-        total,
-      })
-    })
-    const beforeDiscountRow = printDiscount
-      ? worksheet.addRow({ order: '', name: 'الإجمالي قبل الخصم', quantity: '', price: '', total: invoiceTotal })
-      : null
-    const discountRow = printDiscount && discount
-      ? worksheet.addRow({
-        order: '',
-        name: discount.mode === 'percentage' ? `الخصم (${discount.value}%)` : 'قيمة الخصم',
-        quantity: '',
-        price: '',
-        total: -discountAmount,
-      })
-      : null
-    const totalRow = worksheet.addRow({
-      order: '',
-      name: 'الإجمالي النهائي',
-      quantity: '',
-      price: '',
-      total: finalTotal,
-    })
-    worksheet.eachRow((row, rowNumber) => {
-      const isTitle = rowNumber === titleRow.number
-      const isInvoiceNumber = rowNumber === invoiceNumberRow.number
-      const isCustomerOrganizer = rowNumber === customerOrganizerRow.number
-      const isBeforeDiscount = rowNumber === beforeDiscountRow?.number
-      const isDiscount = rowNumber === discountRow?.number
-      const isHeader = rowNumber === headerRow.number
-      const isTotal = rowNumber === totalRow.number
-      row.height = isTitle ? 30 : isCustomerOrganizer ? 28 : 24
-      row.eachCell({ includeEmpty: true }, (cell) => {
-        cell.alignment = { horizontal: isTitle || isCustomerOrganizer ? 'center' : isInvoiceNumber ? 'left' : 'right', vertical: 'middle' }
-        if (!isCustomerOrganizer) {
-          cell.font = { name: 'Cairo', size: isTitle ? 16 : isHeader || isTotal || isBeforeDiscount || isDiscount ? 12 : 11, bold: isTitle || isHeader || isTotal || isBeforeDiscount || isDiscount, color: { argb: isHeader ? 'FFFFFFFF' : isTitle ? 'FF007D79' : isDiscount ? 'FFC62828' : isInvoiceNumber ? 'FFC62828' : 'FF203044' } }
-        }
-        if (isTitle) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF5F7F9' } }
-        if (isHeader) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF007D79' } }
-        if (isBeforeDiscount) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF6E5' } }
-        if (isDiscount) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFEFED' } }
-        if (isTotal) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE4F3F0' } }
-      })
-    })
-    const totalAmountCell = worksheet.getCell(`E${totalRow.number}`)
-    const redBorder = { style: 'medium' as const, color: { argb: 'FFC62828' } }
-    totalAmountCell.border = { top: redBorder, right: redBorder, bottom: redBorder, left: redBorder }
-    worksheet.getCell(`A${customerOrganizerRow.number}`).alignment = { horizontal: 'center', vertical: 'middle', shrinkToFit: true, wrapText: false }
-    worksheet.getColumn('price').numFmt = currency === 'syp' ? '"ل.س" #,##0' : '$#,##0.00'
-    worksheet.getColumn('total').numFmt = currency === 'syp' ? '"ل.س" #,##0' : '$#,##0.00'
-    const buffer = await workbook.xlsx.writeBuffer()
-    if (!isCurrentOwner()) return
-    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `فاتورة-${invoiceNumber}-${invoiceType === 'retail' ? 'مفرق' : 'جملة'}-${currency === 'syp' ? 'ليرة' : 'دولار'}-${dateValue.replaceAll('/', '-')}-${fileTimeValue}.xlsx`
-    document.body.append(link)
-    link.click()
-    link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    showToast(historyPending
-      ? 'تم تصدير الفاتورة وحفظ سجلها على هذا الجهاز بانتظار المزامنة.'
-      : 'تم تصدير الفاتورة بنجاح.')
-  } catch (error) {
-    console.error('Failed to export invoice:', error)
-    showToast('تعذر تصدير الفاتورة. حاول مجددًا.')
-  } finally {
-    button.disabled = false
-  }
 }
 
 async function previewAndExportInvoice(
@@ -4796,15 +4864,16 @@ async function previewAndExportInvoice(
   quantities: Map<string, number>,
   priceOverrides: Map<string, Partial<Record<InvoiceType, InvoicePriceOverride>>>,
   customerName: string,
+  customerAddress: string,
   customerPhone: string,
   organizerName: string,
   discount: InvoiceDiscount | null,
   currency: 'usd' | 'syp',
   getInvoiceNumber: () => Promise<string>,
-  outputFormat: 'image' | 'image-high' | 'excel',
-  exportDialog: HTMLElement,
-  closeExportDialog: () => void,
+  exportDialog?: HTMLElement,
+  closeExportDialog?: () => void,
   archivedInvoice?: InvoiceHistoryDetail,
+  previewBeforeExport = true,
 ) {
   if (!quantities.size) {
     showToast('اختر صنفًا واحدًا على الأقل.')
@@ -4819,7 +4888,7 @@ async function previewAndExportInvoice(
   const sessionId = authSessionId
   const isCurrentOwner = () => Boolean(currentUser) && dataUserId === ownerId && authSessionId === sessionId
   try {
-    const imageScale = outputFormat === 'image-high' ? 2 : 1
+    const imageScale = 2
     const rows = archivedInvoice
       ? invoiceHistoryExportRows(archivedInvoice)
       : getInvoiceExportRows(invoiceType, quantities, priceOverrides, currency)
@@ -4841,12 +4910,19 @@ async function previewAndExportInvoice(
     const columnEdges = [margin, 280, 520, 660, 1104, rightEdge]
     const tableTop = 218
     const headerHeight = 62
+    const invoiceHeaderOffset = 20
     const createdAt = archivedInvoice?.createdAt ?? new Date().toISOString()
     const nowUtcPlusThree = new Date(Date.parse(createdAt) + (3 * 60 * 60 * 1000))
     const isoUtcPlusThree = nowUtcPlusThree.toISOString()
     const dateValue = isoUtcPlusThree.slice(0, 10).replaceAll('-', '/')
     const timeValue = isoUtcPlusThree.slice(11, 16)
-    const fileTimeValue = isoUtcPlusThree.slice(11, 23).replaceAll(':', '-').replace('.', '-')
+    const fileTimestampValue = `${isoUtcPlusThree.slice(8, 10)}${isoUtcPlusThree.slice(5, 7)}${isoUtcPlusThree.slice(0, 4)}${isoUtcPlusThree.slice(11, 19).replaceAll(':', '')}`
+    const fileCustomerName = customerName
+      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-')
+      .replace(/\s+/g, ' ')
+      .replace(/[. ]+$/g, '')
+      .trim()
+      .slice(0, 80) || 'بدون اسم'
     const headers = [
       { left: columnEdges[0], right: columnEdges[1], text: `الإجمالي (${currency === 'syp' ? 'ل.س' : '$'})`, align: 'right' as CanvasTextAlign },
       { left: columnEdges[1], right: columnEdges[2], text: `السعر (${currency === 'syp' ? 'ل.س' : '$'})`, align: 'right' as CanvasTextAlign },
@@ -4884,6 +4960,26 @@ async function previewAndExportInvoice(
       if (line) lines.push(line)
       return lines.length ? lines : ['']
     })
+    const companyTitle = 'المسالمة للدراجات النارية وقطع الغيار'
+    const companyTitleFont = `bold 38px ${invoiceCanvasFont}`
+    const companyTitleCanvas = document.createElement('canvas')
+    const companyTitleMeasureContext = companyTitleCanvas.getContext('2d')
+    if (!companyTitleMeasureContext) throw new Error('Canvas 2D context is unavailable')
+    companyTitleMeasureContext.font = companyTitleFont
+    const companyTitlePadding = 8
+    const companyTitleWidth = Math.ceil(Math.min(900, companyTitleMeasureContext.measureText(companyTitle).width)) + companyTitlePadding * 2
+    companyTitleCanvas.width = companyTitleWidth
+    companyTitleCanvas.height = 64
+    const companyTitleContext = companyTitleCanvas.getContext('2d')
+    if (!companyTitleContext) throw new Error('Canvas 2D context is unavailable')
+    companyTitleContext.direction = 'rtl'
+    companyTitleContext.textAlign = 'center'
+    companyTitleContext.font = companyTitleFont
+    companyTitleContext.fillStyle = '#007d79'
+    companyTitleContext.shadowColor = 'rgba(0, 125, 121, .18)'
+    companyTitleContext.shadowBlur = 2
+    companyTitleContext.shadowOffsetY = 1
+    companyTitleContext.fillText(companyTitle, companyTitleWidth / 2, 48, 900)
     const fixedRowHeight = Math.max(66, ...allNameLines.map((lines) => lines.length * 28 + 20))
     const rowsHeight = productsPerImage * fixedRowHeight
     const invoicePages: Blob[] = []
@@ -4907,29 +5003,70 @@ async function previewAndExportInvoice(
       context.lineWidth = 2
       context.strokeRect(20, 20, width - 40, height - 40)
       context.direction = 'rtl'
-      context.textAlign = 'center'
-      context.fillStyle = '#007d79'
-      context.font = `bold 38px ${invoiceCanvasFont}`
-      context.fillText('المسالمة للدراجات النارية وقطع الغيار', width / 2, 66, 900)
+      const companyTitleLeft = (width - companyTitleWidth) / 2
+      const companyTitleTop = 18 + invoiceHeaderOffset
+      const companyTitleCurve = 10
+      const companyTitleStripWidth = 2
+      for (let stripX = 0; stripX < companyTitleWidth; stripX += companyTitleStripWidth) {
+        const stripWidth = Math.min(companyTitleStripWidth, companyTitleWidth - stripX)
+        const normalizedX = (stripX + stripWidth / 2 - companyTitleWidth / 2) / (companyTitleWidth / 2)
+        const curveOffset = companyTitleCurve * normalizedX * normalizedX
+        context.drawImage(
+          companyTitleCanvas,
+          stripX,
+          0,
+          stripWidth,
+          companyTitleCanvas.height,
+          companyTitleLeft + stripX,
+          companyTitleTop + curveOffset,
+          stripWidth,
+          companyTitleCanvas.height,
+        )
+      }
+      context.strokeStyle = '#c6a253'
+      context.lineWidth = 2
+      context.beginPath()
+      context.moveTo(width / 2 - 150, companyTitleTop + 72)
+      context.quadraticCurveTo(width / 2, companyTitleTop + 60, width / 2 + 150, companyTitleTop + 72)
+      context.stroke()
+      context.fillStyle = '#c6a253'
+      context.beginPath()
+      context.moveTo(width / 2, companyTitleTop + 62)
+      context.lineTo(width / 2 + 4, companyTitleTop + 66)
+      context.lineTo(width / 2, companyTitleTop + 70)
+      context.lineTo(width / 2 - 4, companyTitleTop + 66)
+      context.closePath()
+      context.fill()
       context.textAlign = 'right'
       context.fillStyle = '#203044'
       context.font = `bold 15px ${invoiceCanvasFont}`
-      context.fillText(`الصفحة ${pageIndex + 1} من ${pageCount}`, rightEdge - 14, 66, 190)
+      context.fillText(`الصفحة ${pageIndex + 1} من ${pageCount}`, rightEdge - 14, 66 + invoiceHeaderOffset, 190)
       context.textAlign = 'left'
       context.fillStyle = '#c62828'
       context.font = `18px ${invoiceCanvasFont}`
-      context.fillText(`رقم الفاتورة: ${invoiceNumber}`, margin, 66, 250)
+      context.fillText(`رقم الفاتورة: ${invoiceNumber}`, margin, 66 + invoiceHeaderOffset, 250)
+      context.strokeStyle = '#d7e1e4'
+      context.lineWidth = 2
+      context.beginPath()
+      context.moveTo(margin, 102 + invoiceHeaderOffset)
+      context.lineTo(rightEdge, 102 + invoiceHeaderOffset)
+      context.stroke()
       const invoiceInfoParts: { text: string; color: string; bold: boolean; reserveName?: boolean }[] = [
         { text: 'الزبون:', color: '#203044', bold: false },
         { text: customerName, color: '#c62828', bold: true, reserveName: true },
         { text: 'المحترم', color: '#203044', bold: false },
-        { text: ' | ', color: '#203044', bold: false },
-        ...(customerPhone ? [
-          { text: 'هاتف الزبون:', color: '#203044', bold: false },
-          { text: customerPhone, color: '#203044', bold: true },
+        ...(customerAddress ? [
           { text: ' | ', color: '#203044', bold: false },
+          { text: 'العنوان:', color: '#203044', bold: false },
+          { text: customerAddress, color: '#203044', bold: true },
         ] : []),
-        { text: 'منظم الفاتورة:', color: '#c62828', bold: true },
+        ...(customerPhone ? [
+          { text: ' | ', color: '#203044', bold: false },
+          { text: 'الهاتف:', color: '#203044', bold: false },
+          { text: customerPhone, color: '#203044', bold: true },
+        ] : []),
+        { text: ' | ', color: '#203044', bold: false },
+        { text: 'منظم الفاتورة:', color: '#203044', bold: false },
         { text: organizerName, color: '#c62828', bold: true, reserveName: true },
         { text: ' | ', color: '#203044', bold: false },
         { text: `التاريخ: ${dateValue}  |  الوقت: ${timeValue}`, color: '#203044', bold: false },
@@ -4950,14 +5087,14 @@ async function previewAndExportInvoice(
         context.font = `${part.bold ? 'bold ' : ''}${infoFontSize}px ${invoiceCanvasFont}`
         context.fillStyle = part.color
         const partWidth = getInfoPartWidth(part)
-        if (part.text) context.fillText(part.text, infoTextRight, 125)
+        if (part.text) context.fillText(part.text, infoTextRight, 135 + invoiceHeaderOffset)
         infoTextRight -= partWidth + (index < invoiceInfoParts.length - 1 ? 4 : 0)
       })
       context.strokeStyle = '#d7e1e4'
       context.lineWidth = 2
       context.beginPath()
-      context.moveTo(margin, 169)
-      context.lineTo(rightEdge, 169)
+      context.moveTo(margin, 169 + invoiceHeaderOffset)
+      context.lineTo(rightEdge, 169 + invoiceHeaderOffset)
       context.stroke()
       context.fillStyle = '#007d79'
       context.fillRect(margin, tableTop, rightEdge - margin, headerHeight)
@@ -5108,8 +5245,11 @@ async function previewAndExportInvoice(
       invoicePages.push(blob)
     }
     if (!isCurrentOwner()) return
-    const confirmed = await openInvoiceExportPreview(invoicePages, outputFormat, exportDialog)
-    if (!confirmed || !isCurrentOwner()) return
+    if (previewBeforeExport) {
+      if (!exportDialog) return
+      const confirmed = await openInvoiceExportPreview(invoicePages, exportDialog)
+      if (!confirmed || !isCurrentOwner()) return
+    }
     let historyPending = false
     if (!archivedInvoice) {
       if (!ownerId || dataUserId !== ownerId || !currentUser) return
@@ -5120,6 +5260,7 @@ async function previewAndExportInvoice(
         currency,
         createdAt,
         customerName,
+        customerAddress,
         customerPhone,
         organizerName,
         invoiceTotal,
@@ -5130,7 +5271,6 @@ async function previewAndExportInvoice(
         syncStatus: 'pending',
         changeLogStartRevision: 0,
         discount,
-        outputFormat,
         items: rows.map((row) => ({
           productId: row.product.id,
           name: row.product.name,
@@ -5141,34 +5281,13 @@ async function previewAndExportInvoice(
       historyPending = !(await saveInvoiceHistoryRecord(ownerId, detail))
     }
     if (!isCurrentOwner()) return
-    closeExportDialog()
-    if (outputFormat === 'excel') {
-      await exportInvoiceToExcel(
-        button,
-        invoiceType,
-        quantities,
-        priceOverrides,
-        customerName,
-        customerPhone,
-        organizerName,
-        discount,
-        currency,
-        getInvoiceNumber,
-        rows,
-        invoiceNumber,
-        createdAt,
-        historyPending,
-        isCurrentOwner,
-      )
-      return
-    }
+    closeExportDialog?.()
     for (let pageIndex = 0; pageIndex < invoicePages.length; pageIndex += 1) {
       if (!isCurrentOwner()) return
       const url = URL.createObjectURL(invoicePages[pageIndex])
       const link = document.createElement('a')
       link.href = url
-      const qualitySuffix = outputFormat === 'image-high' ? '-فائقة-الجودة' : ''
-      link.download = `فاتورة-${invoiceNumber}-${invoiceType === 'retail' ? 'مفرق' : 'جملة'}-${currency === 'syp' ? 'ليرة' : 'دولار'}-${dateValue.replaceAll('/', '-')}-${fileTimeValue}${qualitySuffix}-صفحة-${pageIndex + 1}-من-${pageCount}.png`
+      link.download = `فاتورة ${invoiceType === 'retail' ? 'مفرق' : 'جملة'} رقم ${invoiceNumber} - ${fileCustomerName} - ${fileTimestampValue} - صفحة ${pageIndex + 1} من ${pageCount}.png`
       document.body.append(link)
       link.click()
       link.remove()
@@ -5193,60 +5312,6 @@ async function previewAndExportInvoice(
   }
 }
 
-async function exportProductsToExcel(button: HTMLButtonElement) {
-  if (!currentUser) {
-    showToast('يجب تسجيل الدخول أولًا.')
-    return
-  }
-  button.disabled = true
-  try {
-    const snapshot = await getDocsFromServer(query(collection(db, 'users', dataUserId, 'products')))
-    const exportProducts = snapshot.docs
-      .map((item) => parseProduct(item.id, item.data()))
-      .filter((product): product is Product => product !== null)
-      .sort(arabicSort)
-    const ExcelJS = await import('exceljs')
-    const workbook = new ExcelJS.Workbook()
-    const worksheet = workbook.addWorksheet('المنتجات', {
-      views: [{ rightToLeft: true, state: 'frozen', ySplit: 1 }],
-      pageSetup: { orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 },
-    })
-    worksheet.columns = [
-      { header: 'اسم المنتج', key: 'name', width: 36 },
-      { header: 'السعر بالدولار (جملة)', key: 'price', width: 24 },
-    ]
-    worksheet.addRows(exportProducts.map((product) => ({
-      name: product.name,
-      price: Number.isFinite(product.price) ? product.price : null,
-    })))
-    worksheet.eachRow((row, rowNumber) => {
-      row.height = rowNumber === 1 ? 26 : 22
-      row.eachCell({ includeEmpty: true }, (cell) => {
-        cell.alignment = { horizontal: 'right', vertical: 'middle' }
-        cell.font = { name: 'Arial', size: rowNumber === 1 ? 12 : 11, bold: rowNumber === 1, color: { argb: rowNumber === 1 ? 'FFFFFFFF' : 'FF203044' } }
-        if (rowNumber === 1) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF007D79' } }
-      })
-    })
-    worksheet.getColumn('price').numFmt = '$#,##0.00'
-    worksheet.autoFilter = { from: 'A1', to: 'B1' }
-    const buffer = await workbook.xlsx.writeBuffer()
-    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `بيانات-المنتجات-${new Date().toISOString().slice(0, 10)}.xlsx`
-    document.body.append(link)
-    link.click()
-    link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    showToast('تم تنزيل بيانات المنتجات بنجاح.')
-  } catch (error) {
-    console.error('Failed to export products:', error)
-    showToast('تعذر تصدير بيانات المنتجات. حاول مجددًا.')
-  } finally {
-    button.disabled = false
-  }
-}
 function renderCategoriesTab(content: HTMLElement) {
   content.innerHTML = `<h2>الفئات</h2><form id="category-form" class="inline-form"><input name="name" maxlength="50" required placeholder="اسم الفئة"><button class="primary-button" type="submit">إنشاء فئة</button></form><p class="modal-error" id="category-error"></p><div class="category-list">${categories.length ? categories.map((category) => `<div class="category-row" data-manage="${category.id}"><button class="category-name" data-manage="${category.id}">${escapeHtml(category.name)} <span>${categoryProductCount(category.id)} ${categoryProductCount(category.id) === 1 ? 'منتج' : 'منتج'}</span></button><button class="secondary-button" data-bulk="${category.id}">إضافة منتجات</button></div>`).join('') : '<p class="empty-copy">لا توجد فئات بعد.</p>'}</div>`;
   content.querySelector<HTMLFormElement>('#category-form')!.addEventListener('submit', async (event) => {

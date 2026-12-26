@@ -30,11 +30,11 @@ export type InvoiceHistoryDiscount = {
 }
 
 export type InvoiceHistoryDetail = InvoiceHistorySummary & {
+  customerAddress: string
   customerPhone: string
   organizerName: string
   discount: InvoiceHistoryDiscount | null
   items: InvoiceHistoryItem[]
-  outputFormat: 'image' | 'image-high' | 'excel'
   changeLogStartRevision: number
 }
 
@@ -44,6 +44,7 @@ export type InvoiceHistoryChange = {
   revision: number
   operationIndex: number
   description: string
+  changedAt?: string
 }
 export type InvoiceHistoryPage = {
   summaries: InvoiceHistorySummary[]
@@ -120,9 +121,12 @@ function openDatabase(): Promise<IDBDatabase> {
 
 const revisionKey = (ownerId: string, id: string, revision: number) => `${ownerId}\u0000${id}\u0000${revision}`
 const changeKey = (ownerId: string, id: string, sequence: string) => `${ownerId}\u0000${id}\u0000${sequence}`
+function normalizeDetailAddress(detail: InvoiceHistoryDetail): InvoiceHistoryDetail {
+  return { ...detail, customerAddress: typeof detail.customerAddress === 'string' ? detail.customerAddress : '' }
+}
 function stripStoredDetail(detail: StoredDetail): InvoiceHistoryDetail {
   const { ownerId: _ownerId, key: _key, ...invoice } = detail
-  return invoice
+  return normalizeDetailAddress(invoice)
 }
 
 export async function saveInvoiceHistory(
@@ -361,7 +365,7 @@ export async function getInvoiceHistoryRevisionPage(
           return
         }
         const { ownerId: _ownerId, invoiceId: _invoiceId, key: _key, ...detail } = cursor.value as StoredRevision
-        revisions.push(detail)
+        revisions.push(normalizeDetailAddress(detail))
         cursor.continue()
       }
       request.onerror = () => reject(request.error ?? new Error('تعذر قراءة نسخ الفاتورة السابقة.'))
@@ -378,7 +382,7 @@ export async function getPendingInvoiceHistoryRevisions(ownerId: string): Promis
       const transaction = database.transaction(revisionStoreName, 'readonly')
       const request = transaction.objectStore(revisionStoreName).index(pendingDetailIndexName).getAll([ownerId, 'pending'])
       request.onsuccess = () => {
-        const revisions = (request.result as StoredRevision[]).map(({ ownerId: _ownerId, invoiceId: _invoiceId, key: _key, ...detail }) => detail)
+        const revisions = (request.result as StoredRevision[]).map(({ ownerId: _ownerId, invoiceId: _invoiceId, key: _key, ...detail }) => normalizeDetailAddress(detail))
         resolve(revisions)
       }
       request.onerror = () => reject(request.error ?? new Error('تعذر قراءة نسخ الفواتير التي تنتظر المزامنة.'))
