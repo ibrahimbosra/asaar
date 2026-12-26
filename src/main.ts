@@ -881,10 +881,23 @@ function renderAuth(error = '', signUp = false) {
 
 function renderProductsShell() {
   applyTheme(settings.darkMode)
-  appRoot.innerHTML = `<main class="products-page"><header class="topbar"><div class="search-box">${svg('search')}<input id="search" type="search" placeholder="ابحث عن منتج..." autocomplete="off"></div><button class="icon-button" id="add-product" aria-label="إضافة منتج">${svg('plus')}</button><button class="icon-button topbar-install hidden" id="install-app-app" type="button" aria-label="تثبيت التطبيق" title="تثبيت التطبيق">${svg('download')}</button><button class="icon-button invoice-button" id="open-invoice" type="button" aria-label="فتح حساب فاتورة" title="حساب فاتورة"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6M9 16h3"/></svg></button><button class="icon-button" id="open-settings" aria-label="الإعدادات">${svg('settings')}</button></header><p class="offline-status" id="offline-status" role="status" aria-live="polite" hidden></p><nav class="category-bar" id="category-bar" aria-label="الفئات"></nav><section class="products-list" id="products-list"></section><button class="load-more-products hidden" id="load-more-products" type="button"></button><div class="quick-nav" id="quick-nav"><button id="scroll-top" aria-label="إلى الأعلى">${svg('arrowUp')}</button><button id="scroll-bottom" aria-label="إلى الأسفل">${svg('arrowDown')}</button></div></main>`
+  appRoot.innerHTML = `<main class="products-page"><header class="topbar"><div class="search-box">${svg('search')}<input id="search" type="search" placeholder="ابحث عن منتج..." autocomplete="off"><button class="search-clear" id="search-clear" type="button" aria-label="مسح البحث" title="مسح البحث" hidden>${svg('close')}</button></div><button class="icon-button" id="add-product" aria-label="إضافة منتج">${svg('plus')}</button><button class="icon-button topbar-install hidden" id="install-app-app" type="button" aria-label="تثبيت التطبيق" title="تثبيت التطبيق">${svg('download')}</button><button class="icon-button invoice-button" id="open-invoice" type="button" aria-label="فتح حساب فاتورة" title="حساب فاتورة"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6M9 16h3"/></svg></button><button class="icon-button" id="open-settings" aria-label="الإعدادات">${svg('settings')}</button></header><p class="offline-status" id="offline-status" role="status" aria-live="polite" hidden></p><nav class="category-bar" id="category-bar" aria-label="الفئات"></nav><section class="products-list" id="products-list"></section><button class="load-more-products hidden" id="load-more-products" type="button"></button><div class="quick-nav" id="quick-nav"><button id="scroll-top" aria-label="إلى الأعلى">${svg('arrowUp')}</button><button id="scroll-bottom" aria-label="إلى الأسفل">${svg('arrowDown')}</button></div></main>`
   updateOfflineStatus()
   document.querySelector('.products-page')?.insertAdjacentHTML('beforeend', developerFooter())
-  document.querySelector<HTMLInputElement>('#search')!.addEventListener('input', () => { productDisplayLimit = productPageSize; updateProductList() })
+  const searchInput = document.querySelector<HTMLInputElement>('#search')!
+  const searchBox = document.querySelector<HTMLElement>('.topbar .search-box')!
+  const searchClearButton = document.querySelector<HTMLButtonElement>('#search-clear')!
+  searchBox.addEventListener('click', () => searchInput.focus())
+  searchInput.addEventListener('input', () => {
+    productDisplayLimit = productPageSize
+    updateProductList()
+    searchClearButton.hidden = !searchInput.value
+  })
+  searchClearButton.addEventListener('click', () => {
+    searchInput.value = ''
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }))
+    searchInput.focus()
+  })
   document.querySelector('#add-product')!.addEventListener('click', renderAddModal)
   document.querySelector('#open-invoice')!.addEventListener('click', renderInvoiceModal)
   document.querySelector('#open-settings')!.addEventListener('click', renderSettingsNew)
